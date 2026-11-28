@@ -5,6 +5,7 @@ import { useToast } from '../../../shared/hooks/useToast';
 import { Loader2, ArrowLeft, Building2 } from 'lucide-react';
 import ParkingSettingsForm from '../../owner/ParkingSettingsForm';
 import SpaceManagementModal from '../../owner/components/SpaceManagementModal';
+import ReservationSettingsCard from '../../owner/parking-profile/ReservationSettingsCard';
 import type { ParkingData } from '../../owner/ParkingSettingsForm';
 
 function AdminParkingDetailPage() {
@@ -42,11 +43,8 @@ function AdminParkingDetailPage() {
     is_active: currentParkingLot.isActive ?? true,
     image_url: (currentParkingLot as any).imageUrl ?? "",
     total_spaces: currentParkingLot.spaces?.length ?? 0,
-    settings: {
-      allowOnlineReservations: (currentParkingLot as any).settings?.allowOnlineReservations ?? false,
-      reservationDepositAmount: (currentParkingLot as any).settings?.reservationDepositAmount ?? null,
-    }
   };
+  const lotSettings = (currentParkingLot as any).settings ?? {};
 
   return (
     <div className="p-4 sm:p-6 max-w-4xl mx-auto">
@@ -71,6 +69,17 @@ function AdminParkingDetailPage() {
           parkingData={parkingDataForForm}
           onCancel={() => navigate('/admin/companies')}
           onManageSpaces={() => setShowSpaceModal(true)}
+        />
+      </div>
+
+      {/* Reservas del estacionamiento (mismo bloque que ve el dueño) */}
+      <div className="mt-4 bg-white p-4 sm:p-6 rounded-2xl shadow-sm border border-gray-200 [container-type:inline-size]">
+        <h2 className="mb-4 text-lg font-bold text-gray-900">Reservas del estacionamiento</h2>
+        <ReservationSettingsCard
+          key={refreshKey}
+          parkingLotId={currentParkingLot.id}
+          allowOnlineReservations={lotSettings.allowOnlineReservations ?? false}
+          reservationDepositAmount={lotSettings.reservationDepositAmount ?? null}
         />
       </div>
 

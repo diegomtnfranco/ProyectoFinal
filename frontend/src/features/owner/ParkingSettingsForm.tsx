@@ -1,7 +1,6 @@
 // frontend/src/features/owner/components/ParkingSettingsForm.tsx
-import { useEffect, useState, type FormEvent, useRef } from 'react';
+import { useState, type FormEvent, useRef } from 'react';
 import { useParkingLotsStore } from '../../stores/parkingStore';
-import { useRatesStore } from '../../stores/ratesStore';
 import { useToast } from '../../shared/hooks/useToast';
 import { parkingImageService } from '../../services/parking-image.service';
 import { CircleParking, Loader2 } from 'lucide-react';
@@ -12,8 +11,6 @@ export interface ParkingData {
   is_active: boolean;
   image_url: string;
   total_spaces?: number;
-  /** reservationDepositAmount: seña fija (ARS) de las reservas por jornada */
-  settings: { allowOnlineReservations: boolean; reservationDepositAmount?: number | null };
 }
 
 interface ParkingSettingsFormProps {
@@ -34,11 +31,6 @@ const BTN_OUTLINE_BLUE =
   'transition-colors hover:border-blue-300 hover:bg-blue-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-300';
 const CHECKBOX = 'h-4 w-4 flex-shrink-0 rounded border-gray-300 accent-blue-600';
 
-const VEHICLE_LABELS: Record<string, string> = { car: 'Auto', motorcycle: 'Moto', truck: 'Camioneta', van: 'Furgón' };
-
-/** '' = sin precio por jornada (ese tipo de vehículo no se puede reservar) */
-const dailyValue = (v: number | string | null | undefined) => (v != null && Number(v) > 0 ? String(Number(v)) : '');
-
 const ParkingSettingsForm = ({ parkingData, onCancel, onManageSpaces }: ParkingSettingsFormProps) => {
   const { updateParkingLot, updateParkingImage } = useParkingLotsStore();
   const { showSuccess, showError } = useToast();
@@ -48,54 +40,22 @@ const ParkingSettingsForm = ({ parkingData, onCancel, onManageSpaces }: ParkingS
   const [isUploadingImage, setIsUploadingImage] = useState(false);
   const [formData, setFormData] = useState<ParkingData>(parkingData);
 
-  // Precio por jornada completa de cada tarifa (reservas anticipadas). Se guarda en la tarifa
-  // existente de cada tipo de vehículo; el precio por hora se sigue editando en Tarifas.
-  const { rates, fetchRatesByParkingLot, updateRate } = useRatesStore();
-  const lotRates = rates.filter((r) => String(r.parkingLotId) === String(parkingData.id) && r.isActive !== false);
-  const [dailyPrices, setDailyPrices] = useState<Record<string, string>>({});
-  useEffect(() => {
-    fetchRatesByParkingLot(String(parkingData.id)).catch(() => undefined);
-  }, [parkingData.id, fetchRatesByParkingLot]);
-  const savedDaily = (rateId: string) => dailyValue(lotRates.find((r) => r.id === rateId)?.pricePerDay);
-  const dailyFor = (rateId: string) => dailyPrices[rateId] ?? savedDaily(rateId);
-  const changedDaily = lotRates.filter((r) => dailyFor(r.id).trim() !== savedDaily(r.id));
-  const dailyInvalid = lotRates.some((r) => {
-    const v = dailyFor(r.id).trim();
-    return v !== '' && (!Number.isFinite(Number(v)) || Number(v) < 0);
-  });
-
   // Solo se puede guardar si cambió algo de lo que guarda este formulario
   // (la imagen se sube y guarda al instante, aparte).
   const isDirty =
     formData.name !== parkingData.name ||
-    formData.is_active !== parkingData.is_active ||
-    formData.settings.allowOnlineReservations !== parkingData.settings.allowOnlineReservations ||
-    (formData.settings.reservationDepositAmount ?? null) !== (parkingData.settings.reservationDepositAmount ?? null) ||
-    changedDaily.length > 0;
-
-  const deposit = formData.settings.reservationDepositAmount;
-  const depositInvalid = deposit != null && (!Number.isFinite(deposit) || deposit < 0);
+    formData.is_active !== parkingData.is_active;
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!isDirty || loading || depositInvalid || dailyInvalid) return;
+    if (!isDirty || loading) return;
     setLoading(true);
     try {
-      const { reservationDepositAmount, ...settings } = formData.settings;
+      // La configuración de reservas se guarda aparte, en "Reservas del estacionamiento"
       await updateParkingLot(String(parkingData.id), {
         name: formData.name,
         isActive: formData.is_active,
-        settings: {
-          ...settings,
-          ...(reservationDepositAmount != null ? { reservationDepositAmount } : {}),
-        },
       });
-      // Solo se envía el precio por jornada (el historial de tarifas no registra este cambio)
-      for (const rate of changedDaily) {
-        const v = dailyFor(rate.id).trim();
-        await updateRate(rate.id, { pricePerDay: v === '' ? null : Number(v) });
-      }
-      setDailyPrices({});
       showSuccess("Configuración guardada correctamente");
       onCancel();
     } catch (error) {
@@ -234,100 +194,8 @@ const ParkingSettingsForm = ({ parkingData, onCancel, onManageSpaces }: ParkingS
                   className={CHECKBOX}
                 />
               </label>
-              <label className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3 transition-colors hover:bg-blue-50/40">
-                <span className="text-sm text-gray-900">Permitir reservas online</span>
-                <input
-                  type="checkbox"
-                  checked={formData.settings.allowOnlineReservations}
-                  onChange={(e) => setFormData({
-                    ...formData, 
-                    settings: { ...formData.settings, allowOnlineReservations: e.target.checked }
-                  })}
-                  className={CHECKBOX}
-                />
-              </label>
             </div>
           </fieldset>
-
-          <div>
-            <label htmlFor="reservation-deposit" className="mb-1 block text-base font-bold text-gray-900">
-              Seña de las reservas
-            </label>
-            <p className="mb-2 text-sm text-gray-500">
-              Importe fijo que el cliente paga con su billetera al reservar. Si rechazás la reserva se le devuelve. Sin seña
-              configurada no se aceptan reservas por jornada.
-            </p>
-            <div className="flex items-center gap-2">
-              <span className="text-sm text-gray-700">$</span>
-              <input
-                id="reservation-deposit"
-                type="number"
-                min={0}
-                step={100}
-                inputMode="decimal"
-                value={deposit ?? ''}
-                onChange={(e) =>
-                  setFormData({
-                    ...formData,
-                    settings: {
-                      ...formData.settings,
-                      reservationDepositAmount: e.target.value === '' ? null : Number(e.target.value),
-                    },
-                  })
-                }
-                className={`w-40 rounded-xl border px-3.5 py-2.5 text-sm text-gray-900 focus:outline-none focus:ring-2 focus:ring-blue-200 ${
-                  depositInvalid ? 'border-red-500' : 'border-gray-300 focus:border-blue-500'
-                }`}
-                placeholder="Ej: 3000"
-              />
-            </div>
-            {depositInvalid && <p className="mt-1 text-xs text-red-600">Ingresá un importe válido.</p>}
-          </div>
-
-          <div>
-            <p className="mb-1 block text-base font-bold text-gray-900">Tarifa por jornada</p>
-            <p className="mb-2 text-sm text-gray-500">
-              Precio de una jornada completa para las reservas anticipadas. Si lo dejás vacío, ese tipo de vehículo no se
-              puede reservar.
-            </p>
-            {lotRates.length === 0 ? (
-              <p className="rounded-xl bg-gray-50 p-3 text-sm text-gray-600">
-                Primero creá la tarifa por hora del tipo de vehículo en Tarifas.
-              </p>
-            ) : (
-              <div className="divide-y divide-gray-100 rounded-xl border border-gray-200">
-                {lotRates.map((rate) => {
-                  const value = dailyFor(rate.id);
-                  const invalid = value.trim() !== '' && (!Number.isFinite(Number(value)) || Number(value) < 0);
-                  return (
-                    <label key={rate.id} className="flex items-center justify-between gap-4 px-4 py-3">
-                      <span className="text-sm text-gray-900">
-                        {VEHICLE_LABELS[rate.vehicleType] ?? rate.vehicleType}
-                        <span className="block text-xs text-gray-500">${rate.pricePerHour} / hora</span>
-                      </span>
-                      <span className="flex items-center gap-2">
-                        <span className="text-sm text-gray-700">$</span>
-                        <input
-                          type="number"
-                          min={0}
-                          step={100}
-                          inputMode="decimal"
-                          value={value}
-                          onChange={(e) => setDailyPrices((prev) => ({ ...prev, [rate.id]: e.target.value }))}
-                          aria-label={`Tarifa por jornada de ${VEHICLE_LABELS[rate.vehicleType] ?? rate.vehicleType}`}
-                          className={`w-32 rounded-xl border px-3 py-2 text-sm text-gray-900 focus:outline-none focus:ring-2 focus:ring-blue-200 ${
-                            invalid ? 'border-red-500' : 'border-gray-300 focus:border-blue-500'
-                          }`}
-                          placeholder="Sin reservas"
-                        />
-                      </span>
-                    </label>
-                  );
-                })}
-              </div>
-            )}
-            {dailyInvalid && <p className="mt-1 text-xs text-red-600">Ingresá importes válidos.</p>}
-          </div>
         </div>
       </div>
 
@@ -339,7 +207,7 @@ const ParkingSettingsForm = ({ parkingData, onCancel, onManageSpaces }: ParkingS
         <button type="button" onClick={onCancel} className={BTN_SECONDARY}>
           Cancelar
         </button>
-        <button type="submit" disabled={!isDirty || loading || depositInvalid || dailyInvalid} className={BTN_PRIMARY}>
+        <button type="submit" disabled={!isDirty || loading} className={BTN_PRIMARY}>
           {loading && <Loader2 size={16} className="animate-spin" />}
           {loading ? 'Guardando…' : 'Guardar cambios'}
         </button>
