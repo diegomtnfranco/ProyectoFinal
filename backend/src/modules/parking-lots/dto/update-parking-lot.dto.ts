@@ -34,12 +34,12 @@ export class UpdateSettingsDto {
   @IsOptional()
   maxAdvanceDays?: number;
 
-  @ApiPropertyOptional({ example: 10, description: '% de descuento para reservas programadas (>= 24 h de anticipación)' })
+  @ApiPropertyOptional({ example: 2000, description: 'Seña fija (ARS) que el cliente abona con la billetera al reservar' })
   @IsNumber()
   @Min(0)
-  @Max(100)
+  @Max(10000000)
   @IsOptional()
-  scheduledReservationDiscountPercent?: number;
+  reservationDepositAmount?: number;
 }
 
 // ✅ DTO de actualización DEFINIDO EXPLÍCITAMENTE (sin extender)

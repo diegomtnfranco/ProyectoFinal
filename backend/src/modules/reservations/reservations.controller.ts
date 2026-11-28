@@ -42,6 +42,21 @@ export class ReservationsController {
   }
 
   /**
+   * Pagar (o reintentar) la seña con la billetera
+   * POST /reservations/:id/deposit
+   */
+  @Post(':id/deposit')
+  @Roles(UserRole.CLIENT)
+  @RequiresClientVehicle()
+  @ApiBearerAuth('JWT-auth')
+  @ApiOperation({ summary: 'Pagar la seña de una reserva pendiente de pago', description: 'Debita la seña de la billetera del cliente' })
+  @ApiResponse({ status: 201, description: 'Seña abonada: la reserva espera la confirmación del estacionamiento' })
+  @ApiResponse({ status: 422, description: 'Saldo insuficiente' })
+  async payDeposit(@Param('id', ParseUUIDPipe) id: string, @CurrentUser('id') userId: string) {
+    return this.reservationsService.payDeposit(id, userId);
+  }
+
+  /**
    * Listar todas las reservas (admin)
    * GET /reservations
    */
@@ -57,20 +72,20 @@ export class ReservationsController {
   }
 
   /**
-   * Horarios de ingreso habilitados (botón "Reservar")
+   * Fechas de ingreso habilitadas para reservar por jornada
    * GET /reservations/availability/:parkingLotId?vehicleType=car
    */
   @Get('availability/:parkingLotId')
   @Public()
   @ApiOperation({
-    summary: 'Horarios de ingreso disponibles para reservar',
+    summary: 'Fechas de ingreso disponibles para reservar por jornada',
     description:
-      'Devuelve SOLO horarios futuros en hora en punto, dentro del horario de atención, con al menos 1 h de anticipación ' +
-      'si es el mismo día y con espacio libre. Los horarios con >= 24 h de anticipación son reservas programadas (tarifa diferencial).',
+      'Devuelve solo fechas futuras (hoy únicamente si la jornada no comenzó), dentro de la anticipación máxima y con ' +
+      'al menos un espacio libre durante la jornada completa. Incluye el precio por jornada y la seña.',
   })
   @ApiParam({ name: 'parkingLotId', type: String })
   @ApiQuery({ name: 'vehicleType', required: true })
-  @ApiResponse({ status: 200, description: 'Horarios agrupados por día' })
+  @ApiResponse({ status: 200, description: 'Fechas disponibles' })
   async getAvailability(
     @Param('parkingLotId', ParseUUIDPipe) parkingLotId: string,
     @Query() query: AvailabilityQueryDto,
@@ -79,23 +94,23 @@ export class ReservationsController {
   }
 
   /**
-   * Horarios de egreso posibles para un ingreso elegido
-   * GET /reservations/availability/:parkingLotId/exits?vehicleType=car&startTime=ISO
+   * Fechas de egreso posibles para una fecha de ingreso
+   * GET /reservations/availability/:parkingLotId/exits?vehicleType=car&startDate=AAAA-MM-DD
    */
   @Get('availability/:parkingLotId/exits')
   @Public()
   @ApiOperation({
-    summary: 'Horarios de egreso disponibles',
-    description: 'Para el ingreso elegido, devuelve día y hora aproximada de egreso posibles con el precio estimado.',
+    summary: 'Fechas de egreso disponibles',
+    description: 'Para la fecha de ingreso elegida, devuelve las fechas de egreso posibles con la cantidad de jornadas y el importe total.',
   })
   @ApiParam({ name: 'parkingLotId', type: String })
-  @ApiResponse({ status: 200, description: 'Egresos agrupados por día' })
-  @ApiResponse({ status: 400, description: 'Ingreso inválido' })
+  @ApiResponse({ status: 200, description: 'Egresos posibles' })
+  @ApiResponse({ status: 400, description: 'Fecha de ingreso inválida' })
   async getExitOptions(
     @Param('parkingLotId', ParseUUIDPipe) parkingLotId: string,
     @Query() query: ExitOptionsQueryDto,
   ) {
-    return this.reservationsService.getExitOptions(parkingLotId, query.vehicleType, query.startTime);
+    return this.reservationsService.getExitOptions(parkingLotId, query.vehicleType, query.startDate);
   }
 
   /**

@@ -27,6 +27,9 @@ interface ReservationRow {
   client_user_id: string;
   client_name: string;
   owner_user_id: string;
+  billing_mode: string | null;
+  no_show: boolean;
+  total_amount: string | null;
 }
 
 const fmt = new Intl.DateTimeFormat('es-AR', {
@@ -79,7 +82,8 @@ export class ReservationNotificationsSubscriber implements EntitySubscriberInter
     const rows: ReservationRow[] = await this.dataSource.query(
       `SELECT r.id, r.status, r.vehicle_plate, r."vehicleType" AS vehicle_type, r.start_time, r.end_time,
               pl.id AS parking_lot_id, pl.name AS parking_lot_name, s.space_number,
-              cp.user_id AS client_user_id, cp.name AS client_name, po.user_id AS owner_user_id
+              cp.user_id AS client_user_id, cp.name AS client_name, po.user_id AS owner_user_id,
+              r.billing_mode, r.no_show, r.total_amount
          FROM reservations r
          JOIN spaces s ON s.id = r.space_id
          JOIN parking_lots pl ON pl.id = s.parking_lot_id
@@ -105,7 +109,8 @@ export class ReservationNotificationsSubscriber implements EntitySubscriberInter
 
     switch (r.status) {
       case ReservationStatus.PENDING_CONFIRMATION:
-        if (previousStatus !== null) return; // solo al crearse
+        // al crearse, o cuando el cliente terminó de pagar la seña (reservas por jornadas)
+        if (previousStatus !== null && previousStatus !== ReservationStatus.PENDING_PAYMENT) return;
         await this.notifyStaff(r, {
           type: NotificationType.RESERVATION_REQUEST,
           title: 'Nueva solicitud de reserva',
@@ -151,9 +156,11 @@ export class ReservationNotificationsSubscriber implements EntitySubscriberInter
           title: rejected
             ? 'Reserva rechazada'
             : 'Reserva cancelada por el estacionamiento',
-          message: rejected
-            ? `${r.parking_lot_name} rechazó tu solicitud de reserva para ${r.vehicle_plate} (${when}).`
-            : `${r.parking_lot_name} canceló tu reserva para ${r.vehicle_plate} (${when}).`,
+          message:
+            (rejected
+              ? `${r.parking_lot_name} rechazó tu solicitud de reserva para ${r.vehicle_plate} (${when}).`
+              : `${r.parking_lot_name} canceló tu reserva para ${r.vehicle_plate} (${when}).`) +
+            (await this.refundNote(r.id)),
           dedupeKey: `reservation:${r.id}:cancelled_by_parking`,
           data: {
             reservationId: r.id,
@@ -165,9 +172,38 @@ export class ReservationNotificationsSubscriber implements EntitySubscriberInter
         });
         return;
       }
+      case ReservationStatus.EXPIRED: {
+        // Solo reservas por jornadas: las históricas ya avisan por mail
+        if (r.billing_mode !== 'daily') return;
+        if (previousStatus === ReservationStatus.PENDING_PAYMENT) return; // nunca se pagó la seña
+        const message = r.no_show
+          ? `Tu reserva en ${r.parking_lot_name} para ${r.vehicle_plate} (${when}) venció sin ingreso. Quedó pendiente el saldo de todas las jornadas reservadas: lo encontrás en Billetera > Pendientes.`
+          : `${r.parking_lot_name} no respondió a tiempo tu solicitud de reserva para ${r.vehicle_plate} (${when}).${await this.refundNote(r.id)}`;
+        await this.notifications.notifyUsers([r.client_user_id], {
+          type: NotificationType.RESERVATION_EXPIRED,
+          title: r.no_show ? 'Reserva vencida sin ingreso' : 'Reserva vencida',
+          message,
+          dedupeKey: `reservation:${r.id}:expired`,
+          data: { reservationId: r.id, parkingLotId: r.parking_lot_id, parkingLotName: r.parking_lot_name },
+          link: r.no_show ? '/client/wallet?tab=pending' : '/client/my-reservations',
+          ...base,
+        });
+        return;
+      }
       default:
         return;
     }
+  }
+
+  /** " Te devolvimos la seña ($ X) a tu billetera." si hubo devolución */
+  private async refundNote(reservationId: string): Promise<string> {
+    const rows: { amount_cents: string }[] = await this.dataSource.query(
+      `SELECT amount_cents FROM payments WHERE obligation_key = $1 AND status = 'REFUNDED' LIMIT 1`,
+      [`reservation:${reservationId}`],
+    );
+    if (!rows[0]) return '';
+    const pesos = Number(rows[0].amount_cents) / 100;
+    return ` Te devolvimos la seña ($ ${pesos.toLocaleString('es-AR', { maximumFractionDigits: 2 })}) a tu billetera.`;
   }
 
   /** Dueño y empleados activos del estacionamiento (cada rol con su ruta) */

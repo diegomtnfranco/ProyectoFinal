@@ -28,6 +28,13 @@ export class RateResponseDto {
   pricePerHour!: number;
 
   @ApiProperty({
+    example: 16000,
+    nullable: true,
+    description: 'Precio por jornada completa (reservas anticipadas). Null = sin reservas por jornada',
+  })
+  pricePerDay?: number | null;
+
+  @ApiProperty({
     enum: ['hourly', 'daily', 'weekly'],
     example: 'hourly',
     description: 'Tipo de tarifa aplicable',

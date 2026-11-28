@@ -43,7 +43,8 @@ function AdminParkingDetailPage() {
     image_url: (currentParkingLot as any).imageUrl ?? "",
     total_spaces: currentParkingLot.spaces?.length ?? 0,
     settings: {
-      allowOnlineReservations: (currentParkingLot as any).settings?.allowOnlineReservations ?? false
+      allowOnlineReservations: (currentParkingLot as any).settings?.allowOnlineReservations ?? false,
+      reservationDepositAmount: (currentParkingLot as any).settings?.reservationDepositAmount ?? null,
     }
   };
 

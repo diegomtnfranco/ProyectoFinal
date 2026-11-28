@@ -24,8 +24,8 @@ export class RateChangeInfoDto {
 }
 /** Estado de pago asociado a la tarjeta. NONE = sin pago registrado; COVERED = cubierto por la reserva */
 export class ActivityPaymentDto {
-  @ApiProperty({ enum: ['PENDING', 'APPROVED', 'REJECTED', 'CANCELLED', 'NONE', 'COVERED'] })
-  status!: 'PENDING' | 'APPROVED' | 'REJECTED' | 'CANCELLED' | 'NONE' | 'COVERED';
+  @ApiProperty({ enum: ['PENDING', 'APPROVED', 'REJECTED', 'CANCELLED', 'REFUNDED', 'NONE', 'COVERED'] })
+  status!: 'PENDING' | 'APPROVED' | 'REJECTED' | 'CANCELLED' | 'REFUNDED' | 'NONE' | 'COVERED';
 
   @ApiPropertyOptional({ nullable: true, enum: ['WALLET', 'MERCADO_PAGO', 'PRESENTIAL'] })
   method!: 'WALLET' | 'MERCADO_PAGO' | 'PRESENTIAL' | null;

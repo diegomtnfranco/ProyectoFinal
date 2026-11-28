@@ -11,6 +11,8 @@ import { Repository, DataSource, LessThan, In, MoreThan, EntityManager } from 't
 import { Occupancy } from './entities/occupancy.entity';
 import { Space, SpaceStatus } from '../spaces/entities/space.entity';
 import { Reservation, ReservationStatus } from '../reservations/entities/reservation.entity';
+import { ParkingLot } from '../parking-lots/entities/parking-lot.entity';
+import { normalizePlate, sqlNormalizedPlate } from '../client-vehicles/plate.util';
 import { CheckInDto } from './dto/check-in.dto';
 import { CheckOutDto } from './dto/check-out.dto';
 import { ActiveOccupancyResponseDto } from './dto/active-occupancy-response.dto';
@@ -502,14 +504,19 @@ export class OccupancyService {
       return null;
     }
 
-    // 3. Verificar conflictos con reservas confirmadas/pendientes
+    // 3. Verificar conflictos con reservas: las vigentes y las que empiezan dentro de la
+    //    ventana de bloqueo del estacionamiento (blockSpaceHoursBefore), para que un ingreso
+    //    sin reserva no tome un espacio comprometido para dentro de un rato
     const spaceIds = compatibleSpaces.map(s => s.id);
+    const lot = await em.findOne(ParkingLot, { where: { id: parkingLotId } });
+    const now = new Date();
+    const soon = new Date(now.getTime() + (lot?.settings?.blockSpaceHoursBefore ?? 2) * 60 * 60 * 1000);
     const conflictingReservations = await em.find(Reservation, {
       where: {
         spaceId: In(spaceIds),
-        status: In([ReservationStatus.PENDING_CONFIRMATION, ReservationStatus.CONFIRMED]),
-        startTime: LessThan(new Date()),
-        endTime: MoreThan(new Date()),
+        status: In([ReservationStatus.PENDING_PAYMENT, ReservationStatus.PENDING_CONFIRMATION, ReservationStatus.CONFIRMED]),
+        startTime: LessThan(soon),
+        endTime: MoreThan(now),
       },
     });
 
@@ -689,17 +696,32 @@ private async findReservationByVehiclePlate(
   manager?: EntityManager
 ): Promise<Reservation | null> {
   const em = manager || this.dataSource.manager;
+  const plate = normalizePlate(vehiclePlate);
+  if (!plate) return null;
+
+  // Solo una reserva confirmada que esté vigente o por empezar (ventana de bloqueo del
+  // espacio). Antes bastaba con que no hubiera terminado: un ingreso de hoy podía
+  // consumir una reserva de la semana siguiente y marcarla como completada.
+  const lot = await em.findOne(ParkingLot, { where: { id: parkingLotId } });
+  const now = new Date();
+  const earliest = new Date(now.getTime() + (lot?.settings?.blockSpaceHoursBefore ?? 2) * 60 * 60 * 1000);
+  const candidate = await em
+    .createQueryBuilder(Reservation, 'r')
+    .innerJoin('r.space', 's')
+    .where('s.parking_lot_id = :parkingLotId', { parkingLotId })
+    .andWhere('r.status = :status', { status: ReservationStatus.CONFIRMED })
+    .andWhere(`${sqlNormalizedPlate('r.vehicle_plate')} = :plate`, { plate })
+    .andWhere('r.end_time > :now', { now })
+    .andWhere('r.start_time <= :earliest', { earliest })
+    .orderBy('r.start_time', 'ASC')
+    .select(['r.id'])
+    .getOne();
+  if (!candidate) return null;
 
   const reservation = await em.findOne(Reservation, {
-    where: {
-      vehiclePlate: vehiclePlate.trim().toUpperCase(),
-      status: In([ReservationStatus.CONFIRMED]),
-      space: { parkingLotId },
-      endTime: MoreThan(new Date()),
-    },
+    where: { id: candidate.id },
     relations: ['space', 'space.parkingLot', 'client', 'client.user'],
   });
-
   return reservation || null;
 }
 

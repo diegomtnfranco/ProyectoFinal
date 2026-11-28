@@ -1,11 +1,13 @@
 // Billetera demo + pagos (wallet, Mercado Pago Sandbox, presencial).
 // Todos los importes llegan del backend en centavos enteros.
 
-export type PaymentStatus = 'PENDING' | 'APPROVED' | 'REJECTED' | 'CANCELLED';
+/** REFUNDED = seña de reserva devuelta a la billetera (una sola vez) */
+export type PaymentStatus = 'PENDING' | 'APPROVED' | 'REJECTED' | 'CANCELLED' | 'REFUNDED';
 /** NONE = sin pago registrado; COVERED = cubierto por el pago de la reserva */
 export type PaymentSummaryStatus = PaymentStatus | 'NONE' | 'COVERED';
 export type PaymentMethod = 'WALLET' | 'MERCADO_PAGO' | 'PRESENTIAL';
-export type ObligationType = 'RESERVATION' | 'OCCUPANCY';
+/** RES_BALANCE = saldo de una reserva por jornadas vencida sin ingreso (total − seña) */
+export type ObligationType = 'RESERVATION' | 'OCCUPANCY' | 'RES_BALANCE';
 
 export interface Wallet {
   id: string;
@@ -20,7 +22,7 @@ export interface Wallet {
 export interface WalletTransaction {
   id: string;
   type: 'CREDIT' | 'DEBIT';
-  kind: 'DEMO_TOPUP' | 'PAYMENT';
+  kind: 'DEMO_TOPUP' | 'PAYMENT' | 'REFUND';
   amountCents: number;
   balanceAfterCents: number;
   description: string;

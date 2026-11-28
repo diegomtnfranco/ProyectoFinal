@@ -1,7 +1,7 @@
 import { ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { EntityManager } from 'typeorm';
 import { Occupancy } from '../occupancy/entities/occupancy.entity';
-import { Reservation, ReservationStatus } from '../reservations/entities/reservation.entity';
+import { DAILY_BILLING, Reservation, ReservationStatus } from '../reservations/entities/reservation.entity';
 import { decimalToCents } from './money.util';
 import {
   ObligationType,
@@ -30,6 +30,8 @@ export interface Obligation {
   amountCents: number;
   /** Clientes que pueden pagar esta obligación desde la app */
   payerUserIds: string[];
+  /** Seña de una reserva por jornadas: solo se paga con la billetera del cliente */
+  walletOnly?: boolean;
 }
 
 /**
@@ -40,7 +42,54 @@ export interface Obligation {
 @Injectable()
 export class ObligationResolverService {
   async resolve(manager: EntityManager, type: ObligationTypeValue, id: string): Promise<Obligation> {
-    return type === ObligationType.RESERVATION ? this.resolveReservation(manager, id) : this.resolveOccupancy(manager, id);
+    if (type === ObligationType.RESERVATION) return this.resolveReservation(manager, id);
+    if (type === ObligationType.RES_BALANCE) return this.resolveReservationBalance(manager, id);
+    return this.resolveOccupancy(manager, id);
+  }
+
+  /** La seña de las reservas por jornadas no se paga con Mercado Pago ni en forma presencial */
+  assertNotWalletOnly(obligation: Obligation): void {
+    if (obligation.walletOnly) {
+      throw new ConflictException({
+        code: PaymentErrorCode.WALLET_ONLY,
+        message: 'La seña de la reserva se paga con la billetera',
+      });
+    }
+  }
+
+  /**
+   * Efecto del pago aprobado sobre la obligación, dentro de la misma transacción:
+   * la seña pagada pasa la reserva de "pendiente de pago" a "pendiente de confirmación".
+   * Si la reserva ya no espera la seña (venció o se canceló), se revierte el pago completo.
+   */
+  async applyApproved(manager: EntityManager, obligation: Obligation): Promise<void> {
+    if (obligation.type !== ObligationType.RESERVATION || !obligation.walletOnly) return;
+    const reservation = await manager.findOne(Reservation, {
+      where: { id: obligation.id },
+      lock: { mode: 'pessimistic_write' },
+    });
+    const now = new Date();
+    if (
+      !reservation ||
+      reservation.status !== ReservationStatus.PENDING_PAYMENT ||
+      (reservation.expiresAt && reservation.expiresAt <= now)
+    ) {
+      throw new ConflictException({
+        code: PaymentErrorCode.NOT_PAYABLE,
+        message: 'La reserva ya no espera el pago de la seña',
+      });
+    }
+    const lot: { settings: { reservationHoldMinutes?: number } | null }[] = await manager.query(
+      `SELECT pl.settings FROM spaces s JOIN parking_lots pl ON pl.id = s.parking_lot_id WHERE s.id = $1`,
+      [reservation.spaceId],
+    );
+    const holdMinutes = lot[0]?.settings?.reservationHoldMinutes || 120;
+    const expiresAt = new Date(now.getTime() + holdMinutes * 60_000);
+    // el estacionamiento tiene que responder antes de que empiece la primera jornada
+    if (expiresAt > reservation.startTime) expiresAt.setTime(new Date(reservation.startTime).getTime());
+    reservation.status = ReservationStatus.PENDING_CONFIRMATION;
+    reservation.expiresAt = expiresAt;
+    await manager.save(reservation);
   }
 
   assertPayer(obligation: Obligation, userId: string): void {
@@ -85,6 +134,7 @@ export class ObligationResolverService {
       relations: ['client', 'space', 'space.parkingLot'],
     });
     if (!reservation) throw new NotFoundException('Reserva no encontrada');
+    if (reservation.billingMode === DAILY_BILLING) return this.resolveDeposit(reservation);
 
     // D2: solo reservas confirmadas por el estacionamiento
     if (reservation.status !== ReservationStatus.CONFIRMED) {
@@ -111,6 +161,81 @@ export class ObligationResolverService {
       billedAmountCents: billed,
       coveredAmountCents: 0,
       amountCents: billed,
+      payerUserIds: reservation.client?.userId ? [reservation.client.userId] : [],
+    };
+  }
+
+  /** Seña fija de una reserva por jornadas: se paga al reservar, antes de la confirmación del dueño */
+  private resolveDeposit(reservation: Reservation): Obligation {
+    if (reservation.status !== ReservationStatus.PENDING_PAYMENT) {
+      throw new ConflictException({
+        code: PaymentErrorCode.NOT_PAYABLE,
+        message: 'La seña de esta reserva ya fue abonada o la reserva no admite pagos',
+      });
+    }
+    if (reservation.expiresAt && new Date(reservation.expiresAt) <= new Date()) {
+      throw new ConflictException({ code: PaymentErrorCode.NOT_PAYABLE, message: 'Venció el plazo para pagar la seña' });
+    }
+    const billed = decimalToCents(reservation.depositAmount ?? null);
+    if (!billed || billed <= 0) {
+      throw new ConflictException({ code: PaymentErrorCode.NOT_PAYABLE, message: 'La reserva no tiene seña' });
+    }
+    const lotName = reservation.space.parkingLot?.name ?? 'Estacionamiento';
+    return {
+      type: ObligationType.RESERVATION,
+      id: reservation.id,
+      key: obligationKey(ObligationType.RESERVATION, reservation.id),
+      parkingLotId: reservation.space.parkingLotId,
+      parkingLotName: reservation.space.parkingLot?.name ?? '',
+      reservationId: reservation.id,
+      occupancyId: null,
+      vehiclePlate: reservation.vehiclePlate?.toUpperCase() ?? null,
+      concept: `Seña de reserva · ${lotName}`,
+      billedAmountCents: billed,
+      coveredAmountCents: 0,
+      amountCents: billed,
+      payerUserIds: reservation.client?.userId ? [reservation.client.userId] : [],
+      walletOnly: true,
+    };
+  }
+
+  /**
+   * Reserva por jornadas vencida sin ingreso: se cobra el total de todos los días
+   * reservados menos la seña abonada.
+   */
+  private async resolveReservationBalance(manager: EntityManager, id: string): Promise<Obligation> {
+    const reservation = await manager.findOne(Reservation, {
+      where: { id },
+      relations: ['client', 'space', 'space.parkingLot'],
+    });
+    if (!reservation) throw new NotFoundException('Reserva no encontrada');
+    if (
+      reservation.billingMode !== DAILY_BILLING ||
+      reservation.status !== ReservationStatus.EXPIRED ||
+      !reservation.noShow
+    ) {
+      throw new ConflictException({
+        code: PaymentErrorCode.NOT_PAYABLE,
+        message: 'Esta reserva no tiene saldo pendiente',
+      });
+    }
+    const billed = decimalToCents(reservation.totalAmount ?? null) ?? 0;
+    const covered = await this.reservationCoverage(manager, reservation.id, billed);
+    const lotName = reservation.space.parkingLot?.name ?? 'Estacionamiento';
+    const days = reservation.days ?? 1;
+    return {
+      type: ObligationType.RES_BALANCE,
+      id: reservation.id,
+      key: obligationKey(ObligationType.RES_BALANCE, reservation.id),
+      parkingLotId: reservation.space.parkingLotId,
+      parkingLotName: reservation.space.parkingLot?.name ?? '',
+      reservationId: reservation.id,
+      occupancyId: null,
+      vehiclePlate: reservation.vehiclePlate?.toUpperCase() ?? null,
+      concept: `Saldo de reserva sin ingreso (${days} jornada${days === 1 ? '' : 's'}) · ${lotName}`,
+      billedAmountCents: billed,
+      coveredAmountCents: covered,
+      amountCents: Math.max(0, billed - covered),
       payerUserIds: reservation.client?.userId ? [reservation.client.userId] : [],
     };
   }

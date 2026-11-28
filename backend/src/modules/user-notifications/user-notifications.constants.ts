@@ -12,6 +12,8 @@ export const NotificationType = {
   RESERVATION_CONFIRMED: 'reservation_confirmed',
   RESERVATION_REJECTED: 'reservation_rejected',
   RESERVATION_CANCELLED_BY_PARKING: 'reservation_cancelled_by_parking',
+  /** Al cliente: la reserva venció (sin respuesta del estacionamiento o sin ingreso) */
+  RESERVATION_EXPIRED: 'reservation_expired',
   PAYMENT_APPROVED: 'payment_approved',
   PAYMENT_REJECTED: 'payment_rejected',
   PAYMENT_PENDING: 'payment_pending',
@@ -32,6 +34,7 @@ export const NOTIFICATION_CATEGORY: Record<NotificationTypeValue, string> = {
   reservation_confirmed: 'Reservas',
   reservation_rejected: 'Reservas',
   reservation_cancelled_by_parking: 'Reservas',
+  reservation_expired: 'Reservas',
   payment_approved: 'Pagos',
   payment_rejected: 'Pagos',
   payment_pending: 'Pagos',

@@ -13,6 +13,12 @@ export class CreateRateDto {
   @Min(0)
   pricePerHour!: number;
 
+  /** Precio por jornada completa para reservas anticipadas (null = sin reservas por jornada) */
+  @IsNumber()
+  @Min(0)
+  @IsOptional()
+  pricePerDay?: number | null;
+
   @IsEnum(RateType)
   @IsOptional()
   rateType?: RateType;

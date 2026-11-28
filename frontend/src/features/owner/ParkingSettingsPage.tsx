@@ -58,7 +58,8 @@ const ParkingSettingsPage = () => {
     image_url: (currentParkingLot as any).imageUrl ?? "",
     total_spaces: currentParkingLot.stats?.totalSpaces ?? 0,
     settings: {
-      allowOnlineReservations: (currentParkingLot as any).settings?.allowOnlineReservations ?? false
+      allowOnlineReservations: (currentParkingLot as any).settings?.allowOnlineReservations ?? false,
+      reservationDepositAmount: (currentParkingLot as any).settings?.reservationDepositAmount ?? null,
     }
   };
 

@@ -39,6 +39,7 @@ export const statusStyle: Record<PaymentSummaryStatus, { label: string; classNam
   PENDING: { label: 'Pendiente', className: 'bg-amber-100 text-amber-700' },
   REJECTED: { label: 'Rechazado', className: 'bg-red-100 text-red-700' },
   CANCELLED: { label: 'Cancelado', className: 'bg-slate-200 text-slate-600' },
+  REFUNDED: { label: 'Devuelto a la billetera', className: 'bg-blue-100 text-blue-700' },
   NONE: { label: 'Sin pago registrado', className: 'bg-slate-100 text-slate-500' },
   COVERED: { label: 'Cubierto por la reserva', className: 'bg-violet-100 text-violet-700' },
 };

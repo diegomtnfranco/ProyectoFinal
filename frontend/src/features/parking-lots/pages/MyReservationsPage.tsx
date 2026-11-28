@@ -19,7 +19,8 @@ import {
   Trash2,
   Eye,
   Truck,
-  Motorbike
+  Motorbike,
+  Wallet
 } from 'lucide-react';
 import { useReservationsStore } from '../../../stores/reservationStore';
 import { useWebsocketStore } from '../../../stores/websocketStore';
@@ -30,8 +31,17 @@ import { usePaidReservations } from '../../payments/hooks/usePaidReservations';
 import { useToast } from '../../../shared/hooks/useToast';
 import { ReservationStatus, VehicleType, type ReservationStatusType, type UserVehicleType } from '../../../types/auth.types';
 import type { Reservation } from '../../../types/parking.types';
+import { formatShortDate } from '../../../shared/components/reservation/schedule.utils';
 
 type FilterPeriod = 'all' | 'upcoming' | 'past' | 'pending' | 'confirmed' | 'cancelled' | 'completed';
+
+const isDaily = (r: Reservation) => r.billingMode === 'daily';
+const ACTIVE_STATUSES = ['pending_payment', 'pending_confirmation', 'confirmed'];
+/** Próxima o en curso: una reserva por jornadas sigue vigente hasta el cierre de su última jornada */
+const isUpcoming = (r: Reservation, now: Date) =>
+  isDaily(r)
+    ? ACTIVE_STATUSES.includes(r.status) && new Date(r.endTime) > now
+    : new Date(r.startTime) > now && r.status !== 'cancelled_by_client' && r.status !== 'cancelled_by_parking';
 
 const vehicleConfig: Record<UserVehicleType, { name: string; icon: JSX.Element }> = {
   [VehicleType.CAR]: { name: "Auto", icon: <Car className="w-5 h-5" /> },
@@ -43,7 +53,8 @@ const vehicleConfig: Record<UserVehicleType, { name: string; icon: JSX.Element }
 function MyReservationsPage() {
   const navigate = useNavigate();
   const { user } = useAuthStore();
-  const { myReservations, isLoading, totalSpent, fetchMyReservations, cancelReservation, updateReservationStatus } = useReservationsStore();
+  const { myReservations, isLoading, totalSpent, fetchMyReservations, cancelReservation, updateReservationStatus, payDeposit } = useReservationsStore();
+  const [payingDepositId, setPayingDepositId] = useState<string | null>(null);
   const { paidIds, refresh: refreshPaid } = usePaidReservations();
   const { isConnected, subscribe, unsubscribe } = useWebsocketStore();
   const { showSuccess, showError, showInfo } = useToast();
@@ -103,13 +114,13 @@ function MyReservationsPage() {
     const now = new Date();
     switch (filterStatus) {
       case 'upcoming':
-        filtered = filtered.filter(r => new Date(r.startTime) > now && r.status !== 'cancelled_by_client' && r.status !== 'cancelled_by_parking');
+        filtered = filtered.filter(r => isUpcoming(r, now));
         break;
       case 'past':
         filtered = filtered.filter(r => new Date(r.endTime) < now || r.status === 'completed');
         break;
       case 'pending':
-        filtered = filtered.filter(r => r.status === 'pending_confirmation');
+        filtered = filtered.filter(r => r.status === 'pending_confirmation' || r.status === 'pending_payment');
         break;
       case 'confirmed':
         filtered = filtered.filter(r => r.status === 'confirmed');
@@ -129,7 +140,8 @@ function MyReservationsPage() {
       const term = searchTerm.toLowerCase();
       filtered = filtered.filter(r => 
         r.parkingLotName?.toLowerCase().includes(term) ||
-        r.vehiclePlate.toLowerCase().includes(term)
+        r.vehiclePlate.toLowerCase().includes(term) ||
+        (r.vehicleName ?? '').toLowerCase().includes(term)
       );
     }
 
@@ -147,9 +159,27 @@ function MyReservationsPage() {
     return filtered.sort((a, b) => new Date(b.startTime).getTime() - new Date(a.startTime).getTime());
   }, [myReservations, filterStatus, searchTerm, dateRange]);
 
+  // Pagar la seña pendiente con la billetera
+  const handlePayDeposit = async (id: string) => {
+    setPayingDepositId(id);
+    try {
+      await payDeposit(id);
+      showSuccess('Seña abonada. La reserva espera la confirmación del estacionamiento.');
+    } catch (error) {
+      showError(typeof error === 'string' ? error : 'No se pudo cobrar la seña');
+    } finally {
+      setPayingDepositId(null);
+    }
+  };
+
   // Cancelar reserva
   const handleCancelReservation = async (id: string) => {
-    if (!confirm('¿Estás seguro de que querés cancelar esta reserva?')) return;
+    const reservation = myReservations.find(r => r.id === id);
+    const message =
+      reservation && isDaily(reservation) && reservation.depositStatus === 'paid'
+        ? '¿Querés cancelar esta reserva? La seña abonada no se devuelve.'
+        : '¿Estás seguro de que querés cancelar esta reserva?';
+    if (!confirm(message)) return;
     
     setCancellingId(id);
     try {
@@ -170,6 +200,11 @@ function MyReservationsPage() {
   // Obtener estado de la reserva con estilo
   const getStatusBadge = (status: string) => {
     const statusConfig: Record<string, { label: string; icon: React.ReactNode; color: string }> = {
+      pending_payment: {
+        label: 'Seña pendiente',
+        icon: <Wallet size={14} />,
+        color: 'bg-amber-100 text-amber-700'
+      },
       pending_confirmation: { 
         label: 'Pendiente', 
         icon: <Clock3 size={14} />, 
@@ -235,8 +270,8 @@ const formatCurrency = (amount: number | string) => {
 
 
   const filteredReservations = getFilteredReservations();
-  const upcomingCount = myReservations.filter(r => new Date(r.startTime) > new Date() && r.status !== 'cancelled_by_client' && r.status !== 'cancelled_by_parking').length;
-  const pendingCount = myReservations.filter(r => r.status === 'pending_confirmation').length;
+  const upcomingCount = myReservations.filter(r => isUpcoming(r, new Date())).length;
+  const pendingCount = myReservations.filter(r => r.status === 'pending_confirmation' || r.status === 'pending_payment').length;
 
   if (!user) {
     return (
@@ -439,6 +474,65 @@ const formatCurrency = (amount: number | string) => {
                         {getStatusBadge(reservation.status)}
                       </div>
                       
+                      {isDaily(reservation) ? (
+                        <>
+                          <div className='grid sm:grid-cols-2 gap-2 mt-3 text-sm text-gray-600'>
+                            <div className='flex items-center gap-2'>
+                              <Calendar size={16} className='text-gray-400' />
+                              <span>
+                                Ingreso: {reservation.startDate ? formatShortDate(reservation.startDate) : formatDate(reservation.startTime)}
+                                {reservation.arrivalHour && ` · aprox. ${reservation.arrivalHour}`}
+                              </span>
+                            </div>
+                            <div className='flex items-center gap-2'>
+                              <Clock size={16} className='text-gray-400' />
+                              <span>
+                                Egreso: {reservation.endDate ? formatShortDate(reservation.endDate) : formatDate(reservation.endTime)}
+                                {reservation.departureHour && ` · aprox. ${reservation.departureHour}`}
+                              </span>
+                            </div>
+                            <div className='flex items-center gap-2'>
+                              <Car size={16} className='text-gray-400' />
+                              <span>
+                                Vehículo: {reservation.vehicleName ? `${reservation.vehicleName} · ` : ''}
+                                <span className='font-mono'>{reservation.vehiclePlate}</span>
+                              </span>
+                            </div>
+                            <div className='flex items-center gap-2'>
+                              <MapPin size={16} className='text-gray-400' />
+                              <span>{reservation.parkingLotAddress || `Espacio: ${reservation.spaceNumber || 'Por asignar'}`}</span>
+                            </div>
+                          </div>
+                          <div className='mt-3 flex flex-wrap gap-x-4 gap-y-1 text-sm text-gray-700'>
+                            <span>
+                              {reservation.days} {reservation.days === 1 ? 'jornada' : 'jornadas'} × {formatCurrency(reservation.dailyRate ?? 0)}
+                            </span>
+                            <span className='font-semibold'>Total: {formatCurrency(reservation.totalAmount ?? 0)}</span>
+                            <span>
+                              Seña {formatCurrency(reservation.depositAmount ?? 0)}:{' '}
+                              {reservation.depositStatus === 'paid' ? (
+                                <span className='font-medium text-green-700'>abonada</span>
+                              ) : reservation.depositStatus === 'refunded' ? (
+                                <span className='font-medium text-blue-700'>devuelta a tu billetera</span>
+                              ) : (
+                                <span className='font-medium text-amber-700'>sin pagar</span>
+                              )}
+                            </span>
+                          </div>
+                          {reservation.noShow && (reservation.balanceDue ?? 0) > 0 && (
+                            <div className='mt-3 flex flex-wrap items-center gap-2 rounded-xl bg-red-50 p-3 text-sm text-red-700'>
+                              <AlertCircle size={16} />
+                              <span>Venció sin ingreso: adeudás {formatCurrency(reservation.balanceDue ?? 0)} (total de las jornadas menos la seña).</span>
+                              <button
+                                onClick={() => navigate('/client/wallet?tab=pending')}
+                                className='font-semibold underline'
+                              >
+                                Pagar en Pendientes
+                              </button>
+                            </div>
+                          )}
+                        </>
+                      ) : (
                       <div className='grid sm:grid-cols-2 gap-2 mt-3 text-sm text-gray-600'>
                         <div className='flex items-center gap-2'>
                           <Calendar size={16} className='text-gray-400' />
@@ -457,8 +551,9 @@ const formatCurrency = (amount: number | string) => {
                           <span>Espacio: {reservation.spaceNumber || 'Por asignar'}</span>
                         </div>
                       </div>
+                      )}
                       
-                      {reservation.totalAmount && reservation.status === 'completed' && (
+                      {!isDaily(reservation) && reservation.totalAmount && reservation.status === 'completed' && (
                         <div className='mt-3 flex items-center gap-2 text-green-600 font-semibold'>
                           <CreditCard size={16} />
                           <span>Total: {formatCurrency(reservation.totalAmount)}</span>
@@ -468,7 +563,21 @@ const formatCurrency = (amount: number | string) => {
                     
                     {/* Acciones */}
                     <div className='flex gap-2 items-center'>
-                      <ReservationPayButton reservation={reservation} paid={paidIds.has(reservation.id)} onPaid={refreshPaid} />
+                      {isDaily(reservation) ? (
+                        reservation.status === 'pending_payment' && (
+                          <button
+                            onClick={() => handlePayDeposit(reservation.id)}
+                            disabled={payingDepositId === reservation.id}
+                            className='inline-flex items-center gap-1 rounded-xl bg-blue-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50'
+                            title='Pagar la seña con tu billetera'
+                          >
+                            <Wallet size={16} />
+                            {payingDepositId === reservation.id ? 'Cobrando…' : `Pagar seña ${formatCurrency(reservation.depositAmount ?? 0)}`}
+                          </button>
+                        )
+                      ) : (
+                        <ReservationPayButton reservation={reservation} paid={paidIds.has(reservation.id)} onPaid={refreshPaid} />
+                      )}
                       <button
                         onClick={() => setExpandedReservation(expandedReservation === reservation.id ? null : reservation.id)}
                         className='p-2 text-gray-400 hover:text-blue-600 transition-colors'
@@ -483,7 +592,7 @@ const formatCurrency = (amount: number | string) => {
                       >
                         <Eye size={20} />
                       </button> */}
-                      {(reservation.status === 'pending_confirmation' || reservation.status === 'confirmed') && (
+                      {(reservation.status === 'pending_confirmation' || reservation.status === 'confirmed' || reservation.status === 'pending_payment') && (
                         <button
                           onClick={() => handleCancelReservation(reservation.id)}
                           disabled={cancellingId === reservation.id}
@@ -518,6 +627,24 @@ const formatCurrency = (amount: number | string) => {
                             <p className={new Date(reservation.expiresAt) < new Date() ? 'text-red-600' : ''}>
                               {formatDate(reservation.expiresAt)}
                             </p>
+                          </div>
+                        )}
+                        {reservation.status === 'pending_payment' && (
+                          <div className='md:col-span-2 bg-amber-50 rounded-xl p-3'>
+                            <p className='text-amber-700 text-sm flex items-center gap-2'>
+                              <Wallet size={16} />
+                              Falta pagar la seña con tu billetera para enviar la solicitud al estacionamiento.
+                              {reservation.expiresAt && new Date(reservation.expiresAt) > new Date() && (
+                                <span>Tenés hasta {formatDate(reservation.expiresAt)}.</span>
+                              )}
+                            </p>
+                          </div>
+                        )}
+                        {isDaily(reservation) && (
+                          <div className='md:col-span-2 text-xs text-gray-500'>
+                            Tarifa por jornada completa{reservation.openTime && ` (${reservation.openTime} a ${reservation.closeTime})`}. Si el
+                            estacionamiento rechaza la reserva o no responde a tiempo, la seña vuelve a tu billetera. Si no
+                            ingresás antes del cierre de la última jornada, se adeuda el total de todas las jornadas menos la seña.
                           </div>
                         )}
                         {reservation.status === 'pending_confirmation' && (

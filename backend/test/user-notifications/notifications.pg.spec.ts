@@ -79,8 +79,10 @@ describe('Centro de notificaciones (E2E)', () => {
         .set(H(k))
         .expect(200)
     ).body;
+  // Las reservas por jornada cobran una seña con la billetera: los avisos de pago se
+  // prueban en la suite de pagos, acá solo interesan los de reservas, tarifas y ocupación
   const types = async (k: string) =>
-    (await list(k)).items.map((n: any) => n.type);
+    (await list(k)).items.map((n: any) => n.type).filter((t: string) => !t.startsWith('payment_'));
   const connect = (k: string) =>
     new Promise<void>((resolve, reject) => {
       got[k] = [];
@@ -94,11 +96,11 @@ describe('Centro de notificaciones (E2E)', () => {
       s.on('connect', () => setTimeout(resolve, 200));
       s.on('connect_error', reject);
     });
-  const tomorrowAt = (h: number) => {
-    const d = new Date(Date.now() + 86_400_000);
-    d.setUTCHours(h + 3, 0, 0, 0); // hora de Buenos Aires (UTC-3)
-    return d.toISOString();
-  };
+  /** Fecha local de Buenos Aires dentro de `n` días (reservas por jornada) */
+  const dayKey = (n: number) =>
+    new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Argentina/Buenos_Aires', year: 'numeric', month: '2-digit', day: '2-digit' })
+      .format(new Date(Date.now() + n * 86_400_000));
+  const vehicleOf: Record<string, string> = {};
 
   beforeAll(async () => {
     const { AppModule } = require('../../src/app.module');
@@ -130,10 +132,11 @@ describe('Centro de notificaciones (E2E)', () => {
         [prof[k], u[k], k.toUpperCase()],
       );
       // Desde el checkout QR con pagos, reservar exige al menos un vehículo (D8)
-      await q(
-        `INSERT INTO client_vehicles (client_profile_id, plate, plate_normalized, vehicle_type) VALUES ($1,$2,$2,'car')`,
+      const [v] = await q(
+        `INSERT INTO client_vehicles (client_profile_id, plate, plate_normalized, vehicle_type) VALUES ($1,$2,$2,'car') RETURNING id`,
         [prof[k], `NT${k.toUpperCase()}001`],
       );
+      vehicleOf[k] = v.id;
     }
     const poA = randomUUID();
     const poB = randomUUID();
@@ -176,9 +179,13 @@ describe('Centro de notificaciones (E2E)', () => {
     }
     ids.rateA = randomUUID();
     await q(
-      `INSERT INTO rates (id, parking_lot_id, "vehicleType", price_per_hour) VALUES ($1,$2,'car',2500)`,
+      `INSERT INTO rates (id, parking_lot_id, "vehicleType", price_per_hour, price_per_day) VALUES ($1,$2,'car',2500,20000)`,
       [ids.rateA, lot.A],
     );
+    // reservas por jornada: seña fija configurada y saldo en la billetera de los clientes
+    await q(`UPDATE parking_lots SET settings = settings || '{"reservationDepositAmount": 2000}'::jsonb WHERE id = $1`, [lot.A]);
+    for (const k of ['c1', 'c2'])
+      await request(app.getHttpServer()).post('/api/wallet/me/top-ups').set(H(k)).send({ amountCents: 1_000_000 }).expect(201);
     await q(
       `INSERT INTO rates (id, parking_lot_id, "vehicleType", price_per_hour) VALUES ($1,$2,'car',1000),($3,$4,'car',1000)`,
       [randomUUID(), lot.B, randomUUID(), lot.C],
@@ -200,13 +207,12 @@ describe('Centro de notificaciones (E2E)', () => {
         .set(H('c1'))
         .send({
           parkingLotId: lot.A,
-          vehicleType: 'car',
-          vehiclePlate: 'AB123CD',
-          startTime: tomorrowAt(10),
-          endTime: tomorrowAt(12),
+          clientVehicleId: vehicleOf.c1,
+          startDate: dayKey(1),
+          endDate: dayKey(1),
         })
         .expect(201);
-      ids.res1 = r.body.id;
+      ids.res1 = r.body.reservation.id;
       await wait(1200);
       expect(await types('ownerA')).toEqual(['reservation_request']);
       expect(await types('empA1')).toEqual(['reservation_request']);
@@ -222,7 +228,7 @@ describe('Centro de notificaciones (E2E)', () => {
         link: '/owner/parking',
         readAt: null,
       });
-      expect(owner.message).toMatch(/AB123CD/);
+      expect(owner.message).toMatch(/NTC1001/);
       expect((await list('empA1')).items[0].link).toBe('/employee/parking');
       expect(
         got.ownerA.some(
@@ -252,15 +258,14 @@ describe('Centro de notificaciones (E2E)', () => {
         .set(H('c1'))
         .send({
           parkingLotId: lot.A,
-          vehicleType: 'car',
-          vehiclePlate: 'AB123CD',
-          startTime: tomorrowAt(14),
-          endTime: tomorrowAt(15),
+          clientVehicleId: vehicleOf.c1,
+          startDate: dayKey(2),
+          endDate: dayKey(2),
         })
         .expect(201);
       await wait(1200);
       await request(srv())
-        .post(`/api/reservations/${r.body.id}/cancel-by-parking`)
+        .post(`/api/reservations/${r.body.reservation.id}/cancel-by-parking`)
         .set(H('ownerA'))
         .send({ reason: 'Sin lugar' })
         .expect(201);
@@ -296,10 +301,9 @@ describe('Centro de notificaciones (E2E)', () => {
         .set(H('c2'))
         .send({
           parkingLotId: lot.A,
-          vehicleType: 'car',
-          vehiclePlate: 'ZZ999ZZ',
-          startTime: tomorrowAt(16),
-          endTime: tomorrowAt(17),
+          clientVehicleId: vehicleOf.c2,
+          startDate: dayKey(3),
+          endDate: dayKey(3),
         })
         .expect(201);
       await wait(1200);
@@ -308,14 +312,14 @@ describe('Centro de notificaciones (E2E)', () => {
         .spyOn(service as any, 'insertAndEmit')
         .mockRejectedValue(new Error('caída simulada'));
       await request(srv())
-        .patch(`/api/reservations/${r.body.id}/confirm`)
+        .patch(`/api/reservations/${r.body.reservation.id}/confirm`)
         .set(H('ownerA'))
         .expect(200);
       await wait(1200);
       spy.mockRestore();
       const status = await ds.query(
         `SELECT status FROM reservations WHERE id = $1`,
-        [r.body.id],
+        [r.body.reservation.id],
       );
       expect(status[0].status).toBe('confirmed');
     });

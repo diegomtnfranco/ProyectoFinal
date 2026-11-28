@@ -153,6 +153,44 @@ export class WalletService {
     return tx;
   }
 
+  /**
+   * Devolución de un pago a la billetera. Debe llamarse dentro de una transacción
+   * con el wallet bloqueado. La clave de idempotencia (UNIQUE wallet_id + key)
+   * garantiza que la misma devolución nunca se acredite dos veces.
+   * Devuelve null si esa devolución ya existía.
+   */
+  async creditRefundLocked(
+    manager: EntityManager,
+    wallet: Wallet,
+    amountCents: number,
+    paymentId: string,
+    description: string,
+    idempotencyKey: string,
+  ): Promise<WalletTransaction | null> {
+    const repeated: { id: string }[] = await manager.query(
+      `SELECT id FROM wallet_transactions WHERE wallet_id = $1 AND idempotency_key = $2`,
+      [wallet.id, idempotencyKey],
+    );
+    if (repeated.length) return null;
+    const balanceAfter = wallet.balanceCents + amountCents;
+    const tx = await manager.save(
+      manager.create(WalletTransaction, {
+        walletId: wallet.id,
+        type: WalletTxType.CREDIT,
+        kind: WalletTxKind.REFUND,
+        amountCents,
+        balanceAfterCents: balanceAfter,
+        description: description.slice(0, 200),
+        paymentId,
+        idempotencyKey,
+      }),
+    );
+    wallet.balanceCents = balanceAfter;
+    wallet.totalSpentCents = Math.max(0, wallet.totalSpentCents - amountCents);
+    await manager.save(wallet);
+    return tx;
+  }
+
   /** Contraste saldo vs. movimientos (para pruebas y diagnóstico) */
   async reconcile(walletId: string): Promise<{ balanceCents: number; ledgerCents: number; ok: boolean }> {
     const [row] = await this.dataSource.query(

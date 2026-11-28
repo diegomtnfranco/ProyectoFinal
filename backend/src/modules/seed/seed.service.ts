@@ -360,6 +360,8 @@ export class SeedService implements OnModuleInit {
       settings: {
         ...defaultSettings,
         allowOnlineReservations: true,
+        // seña fija para reservas por jornada (datos de demostración)
+        reservationDepositAmount: 3000,
       },
       isActive: true,
     });
@@ -390,24 +392,28 @@ export class SeedService implements OnModuleInit {
         parkingLotId: parkingLot.id,
         vehicleType: VehicleType.CAR,
         pricePerHour: 2000,
+        pricePerDay: 16000,
         isActive: true,
       }),
       this.rateRepository.create({
         parkingLotId: parkingLot.id,
         vehicleType: VehicleType.MOTORCYCLE,
         pricePerHour: 1500,
+        pricePerDay: 12000,
         isActive: true,
       }),
       this.rateRepository.create({
         parkingLotId: parkingLot.id,
         vehicleType: VehicleType.TRUCK,
         pricePerHour: 2500,
+        pricePerDay: 20000,
         isActive: true,
       }),
       this.rateRepository.create({
         parkingLotId: parkingLot.id,
         vehicleType: VehicleType.VAN,
         pricePerHour: 3000,
+        pricePerDay: 24000,
         isActive: true,
       }),
     ];
