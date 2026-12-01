@@ -17,8 +17,8 @@ import { MercadoPagoService } from './mercadopago/mercadopago.service';
 import { MercadoPagoWebhookController } from './mercadopago/mercadopago-webhook.controller';
 
 /**
- * Billetera demo + pagos (wallet, Mercado Pago Sandbox, presencial).
- * Solo agrega tablas nuevas; lee reservas/ocupaciones sin modificarlas.
+ * Billetera demo + pagos (la nuestra wallet xd, el Mercado Pago Sandbox, y los ponele presencial).
+ * Solo SE agregaN tablas nuevas;
  */
 @Module({
   imports: [TypeOrmModule.forFeature([Wallet, WalletTransaction, Payment, PaymentEvent]), UserNotificationsModule],
@@ -32,6 +32,6 @@ import { MercadoPagoWebhookController } from './mercadopago/mercadopago-webhook.
     MercadoPagoClient,
     MercadoPagoService,
   ],
-  exports: [PaymentsService, ParkingAccessService, WalletService, ObligationResolverService, PaymentNotifierService],
+  exports: [PaymentsService, ParkingAccessService, WalletService, ObligationResolverService, PaymentNotifierService, MercadoPagoService],
 })
 export class PaymentsModule {}

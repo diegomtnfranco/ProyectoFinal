@@ -88,7 +88,7 @@ function QrCheckoutFlow({ token }: { token: string }) {
   const [screen, setScreen] = useState<Screen>({ kind: 'loading' });
   const [quote, setQuote] = useState<QrCheckoutQuote | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [confirming, setConfirming] = useState<'wallet' | 'cash' | null>(null);
+  const [confirming, setConfirming] = useState<'wallet' | 'mp' | 'cash' | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [showDetail, setShowDetail] = useState(false);
@@ -193,6 +193,40 @@ function QrCheckoutFlow({ token }: { token: string }) {
         await loadQuote();
       } else {
         setNotice(errorText(e, 'No se pudo completar el pago. No se realizó ningún cobro.'));
+      }
+    } finally {
+      setBusy(false);
+      setConfirming(null);
+    }
+  };
+
+  const payWithMercadoPago = async () => {
+    if (!match || busy) return;
+    setBusy(true);
+    setNotice(null);
+    try {
+      const result = await checkoutService.payWithMercadoPago(token, match.occupancyId, match.amountCents);
+      if (result.status === 'REDIRECT' && result.redirectUrl) {
+        // La salida ya quedó registrada: se sigue en Mercado Pago (Sandbox) para pagar la estadía
+        window.location.assign(result.redirectUrl);
+        return;
+      }
+      if (result.status === 'COVERED') {
+        setNotice('Tu estadía quedó cubierta por la reserva: no hay nada para pagar.');
+        await loadQuote();
+      } else {
+        // Salida registrada, pero no se pudo abrir Mercado Pago: el pago queda pendiente en la billetera
+        navigate('/client/wallet?tab=pending');
+      }
+    } catch (e) {
+      if (e instanceof PaymentApiError && e.code === 'AMOUNT_CHANGED') {
+        setNotice(`El importe se actualizó a ${formatCents(Number(e.data.amountCents))}. Revisalo y confirmá nuevamente.`);
+        await loadQuote();
+      } else if (e instanceof PaymentApiError && e.code === 'ALREADY_CHECKED_OUT') {
+        setNotice('Este vehículo ya registró su salida.');
+        await loadQuote();
+      } else {
+        setNotice(errorText(e, 'No se pudo iniciar el pago con Mercado Pago. No se realizó ningún cobro.'));
       }
     } finally {
       setBusy(false);
@@ -480,6 +514,7 @@ function QrCheckoutFlow({ token }: { token: string }) {
 
   const balance = q.wallet.balanceCents;
   const canWallet = !!match && q.methods.wallet.enabled && balance >= match.amountCents;
+  const canMercadoPago = !!match && q.methods.mercadoPago.enabled && match.amountCents > 0;
   const otherPending = match?.cashRequest?.status === 'PENDING' ? match.cashRequest : null;
 
   return (
@@ -609,6 +644,11 @@ function QrCheckoutFlow({ token }: { token: string }) {
                   <>
                     Vas a pagar <strong>{formatCents(match.amountCents)}</strong> con tu billetera y registrar la salida.
                   </>
+                ) : confirming === 'mp' ? (
+                  <>
+                    Vas a registrar tu salida y pagar <strong>{formatCents(match.amountCents)}</strong> con Mercado Pago (entorno de prueba, no se cobra dinero real).
+                    Te llevamos a Mercado Pago para completar el pago.
+                  </>
                 ) : (
                   <>Vas a pagar en efectivo al personal del estacionamiento. Te vamos a avisar cuando confirmen tu salida.</>
                 )}
@@ -624,12 +664,12 @@ function QrCheckoutFlow({ token }: { token: string }) {
                 </button>
                 <button
                   type="button"
-                  onClick={() => void (confirming === 'wallet' ? payWithWallet() : requestCash())}
+                  onClick={() => void (confirming === 'wallet' ? payWithWallet() : confirming === 'mp' ? payWithMercadoPago() : requestCash())}
                   disabled={busy}
                   className="inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 py-3 font-semibold text-white hover:bg-emerald-700 disabled:opacity-60"
                 >
                   {busy && <Loader2 size={18} className="animate-spin" aria-hidden="true" />}
-                  {confirming === 'wallet' ? 'Pagar' : 'Enviar solicitud'}
+                  {confirming === 'wallet' ? 'Pagar' : confirming === 'mp' ? 'Ir a Mercado Pago' : 'Enviar solicitud'}
                 </button>
               </div>
             </Card>
@@ -650,18 +690,25 @@ function QrCheckoutFlow({ token }: { token: string }) {
               </button>
               {!canWallet && <p className="px-2 text-xs text-gray-500">Tu saldo no alcanza para esta estadía. Podés pagar en efectivo.</p>}
 
-              {/* 2. Mercado Pago: solo visual, deshabilitado (integración en otra feature) */}
+              {/* 2. Mercado Pago (Sandbox): registra la salida y redirige a pagar */}
               <button
                 type="button"
-                disabled
-                aria-disabled="true"
-                className="flex w-full cursor-not-allowed items-center gap-3 rounded-2xl border-2 border-gray-200 bg-gray-50 p-4 text-left"
+                onClick={() => setConfirming('mp')}
+                disabled={!canMercadoPago}
+                className="flex w-full items-center gap-3 rounded-2xl border-2 border-[#00b1ea] bg-white p-4 text-left shadow-sm transition-colors hover:bg-sky-50 disabled:cursor-not-allowed disabled:border-gray-200 disabled:bg-gray-50 disabled:shadow-none"
               >
-                <span className="flex h-6 w-6 items-center justify-center rounded-full bg-[#00b1ea] text-[10px] font-bold text-white" aria-hidden="true">
+                <span
+                  className={`flex h-6 w-6 items-center justify-center rounded-full text-[10px] font-bold text-white ${canMercadoPago ? 'bg-[#00b1ea]' : 'bg-gray-400'}`}
+                  aria-hidden="true"
+                >
                   MP
                 </span>
-                <span className="flex-1 font-semibold text-gray-500">Mercado Pago</span>
-                <span className="rounded-full bg-gray-200 px-2 py-0.5 text-xs font-medium text-gray-600">Próximamente</span>
+                <span className="flex-1">
+                  <span className={`block font-semibold ${canMercadoPago ? 'text-gray-900' : 'text-gray-500'}`}>Mercado Pago</span>
+                  <span className="block text-sm text-gray-500">
+                    {canMercadoPago ? 'Entorno de prueba: no se cobra dinero real' : 'No disponible en este momento'}
+                  </span>
+                </span>
               </button>
 
               {/* 3. Efectivo: siempre habilitado */}

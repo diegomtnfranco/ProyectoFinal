@@ -96,6 +96,21 @@ export class CheckoutController {
     );
   }
 
+  @Post('qr/checkout/mercadopago')
+  @HttpCode(200)
+  @Roles(UserRole.CLIENT)
+  @RequiresClientVehicle()
+  @ApiOperation({
+    summary:
+      'Salir pagando con Mercado Pago: registra la salida y devuelve la URL de pago',
+  })
+  payWithMercadoPago(
+    @CurrentUser('id') userId: string,
+    @Body() dto: QrCheckoutWalletDto,
+  ) {
+    return this.checkout.payWithMercadoPago(userId, dto);
+  }
+
   @Post('qr/checkout/cash')
   @Roles(UserRole.CLIENT)
   @RequiresClientVehicle()

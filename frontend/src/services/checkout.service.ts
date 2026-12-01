@@ -6,6 +6,7 @@ import type {
   QrCheckInOptions,
   QrCheckInResult,
   CashRequestDetail,
+  MercadoPagoCheckoutResult,
   PendingCashRequest,
   QrCheckoutQuote,
   StaffCheckoutQuote,
@@ -46,6 +47,14 @@ export const checkoutService = {
       url: '/occupancy/qr/checkout/wallet',
       data: { token, occupancyId, expectedAmountCents },
       headers: { 'Idempotency-Key': idempotencyKey },
+    }),
+
+  /** Registra la salida y devuelve la URL de Mercado Pago a la que hay que redirigir */
+  payWithMercadoPago: (token: string, occupancyId: string, expectedAmountCents: number) =>
+    call<MercadoPagoCheckoutResult>({
+      method: 'POST',
+      url: '/occupancy/qr/checkout/mercadopago',
+      data: { token, occupancyId, expectedAmountCents },
     }),
 
   requestCash: (token: string, occupancyId: string) =>
