@@ -5,6 +5,7 @@ import {
   Logger,
   NotFoundException,
   Optional,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { DataSource, EntityManager } from 'typeorm';
 import { Occupancy } from '../entities/occupancy.entity';
@@ -17,6 +18,7 @@ import { UserRole } from '../../users/entities/user.entity';
 import { Payment } from '../../payments/entities/payment.entity';
 import { PaymentsService } from '../../payments/payments.service';
 import { WalletService } from '../../payments/wallet.service';
+import { MercadoPagoService } from '../../payments/mercadopago/mercadopago.service';
 import { ObligationResolverService } from '../../payments/obligation-resolver.service';
 import { PaymentNotifierService } from '../../payments/payment-notifier.service';
 import {
@@ -116,6 +118,7 @@ export class CheckoutService {
     private readonly paymentNotifier: PaymentNotifierService,
     private readonly access: ParkingAccessService,
     private readonly rates: RatesService,
+    private readonly mercadoPago: MercadoPagoService,
     @Optional() private readonly notifications?: UserNotificationsService,
     @Optional() private readonly realtime?: TrackingNotifierService,
   ) {}
@@ -228,8 +231,8 @@ export class CheckoutService {
       wallet: { balanceCents: wallet.balanceCents, currency: wallet.currency },
       methods: {
         wallet: { enabled: true },
-        // Fuera de alcance: integración real en una feature independiente
-        mercadoPago: { enabled: false, comingSoon: true },
+        // Mercado Pago (Sandbox): disponible solo si está configurado en el backend
+        mercadoPago: { enabled: this.mercadoPago.isEnabled(), comingSoon: false },
         cash: { enabled: true },
       },
     };
@@ -403,6 +406,174 @@ export class CheckoutService {
       checkOutTime: result.occupancy?.checkOutTime ?? null,
       spaceNumber: result.space?.spaceNumber ?? null,
     };
+  }
+
+  /**
+   * Salida pagando con Mercado Pago (Sandbox).
+   * El pago de una estadía solo existe cuando la salida ya está registrada, por eso:
+   *  1. se registra el egreso (sin cobro) y se libera el espacio, en una transacción;
+   *  2. se crea el checkout de Mercado Pago y se devuelve la URL para redirigir al cliente.
+   * Si el cliente no completa el pago, queda en Mi billetera > Pendientes.
+   * Cuando Mercado Pago aprueba, el pago (MERCADO_PAGO, APPROVED) suma a las finanzas del dueño.
+   */
+  async payWithMercadoPago(
+    userId: string,
+    dto: { token: string; occupancyId: string; expectedAmountCents: number },
+  ) {
+    if (!this.mercadoPago.isEnabled()) {
+      throw new ServiceUnavailableException({
+        message: 'Mercado Pago no está disponible en este momento',
+      });
+    }
+    const lot = await this.parkingLots.validateQRToken(dto.token, 'check-out');
+    await this.assertHasVehicle(userId);
+
+    const current = await this.dataSource.manager.findOne(Occupancy, {
+      where: { id: dto.occupancyId },
+    });
+
+    // Reintento: la salida ya se registró en un intento anterior y el pago quedó pendiente
+    if (current?.isCompleted) {
+      return this.startMercadoPagoCheckout(userId, dto.occupancyId, null);
+    }
+
+    const result = await this.payments.runUnique(() =>
+      this.dataSource.transaction(async (manager) => {
+        const { occupancy } = await this.lockOwnedActiveOccupancy(
+          manager,
+          userId,
+          lot.id,
+          dto.occupancyId,
+        );
+
+        // Sin vínculo con la estadía, Mercado Pago no podría cobrarla después: no se registra la salida
+        const [link] = await manager.query(
+          `SELECT 1 FROM occupancy_client_links WHERE occupancy_id = $1 AND user_id = $2 AND status = 'linked'`,
+          [occupancy.id, userId],
+        );
+        if (!link) {
+          throw new ConflictException({
+            code: CheckoutErrorCode.NO_MATCH,
+            message:
+              'No pudimos asociar esta estadía a tu cuenta para pagar con Mercado Pago. Pagá con la billetera o en efectivo.',
+          });
+        }
+
+        const at = new Date();
+        const charge = await this.occupancies.computeFinalCharge(
+          manager,
+          occupancy,
+          lot.id,
+          at,
+        );
+        const billed = decimalToCents(charge.totalAmount) ?? 0;
+        const covered = await this.resolver.reservationCoverage(
+          manager,
+          occupancy.reservationId,
+          billed,
+        );
+        const amountCents = Math.max(0, billed - covered);
+        if (amountCents !== dto.expectedAmountCents) {
+          throw new ConflictException({
+            code: CheckoutErrorCode.AMOUNT_CHANGED,
+            message: 'El importe se actualizó. Revisalo y confirmá nuevamente.',
+            amountCents,
+          });
+        }
+
+        this.occupancies.applyCheckOut(occupancy, charge, at, { viaQr: true });
+        await manager.save(occupancy);
+        const space = await this.occupancies.releaseSpace(
+          manager,
+          occupancy.space,
+        );
+
+        // Si había una solicitud de efectivo pendiente, queda resuelta (el pago sigue pendiente)
+        const request = await this.resolvePendingRequest(
+          manager,
+          occupancy.id,
+          {
+            status: CheckoutRequestStatus.COMPLETED_UNPAID,
+            by: userId,
+            paymentId: null,
+          },
+        );
+
+        return { occupancy, space, charge, request, amountCents };
+      }),
+    );
+
+    this.occupancies.afterCheckOut(
+      result.occupancy,
+      result.space,
+      result.charge.totalAmount,
+      true,
+    );
+    if (result.request) void this.emitRequestUpdated(result.request);
+
+    // Estadía cubierta por la reserva: no hay nada que cobrar
+    if (result.amountCents <= 0) {
+      return {
+        status: 'COVERED' as const,
+        redirectUrl: null,
+        paymentId: null,
+        occupancyId: result.occupancy.id,
+        vehiclePlate: result.occupancy.vehiclePlate ?? null,
+        amountCents: 0,
+        checkOutTime: result.occupancy.checkOutTime ?? null,
+        spaceNumber: result.space?.spaceNumber ?? null,
+      };
+    }
+    return this.startMercadoPagoCheckout(userId, result.occupancy.id, {
+      vehiclePlate: result.occupancy.vehiclePlate ?? null,
+      amountCents: result.amountCents,
+      checkOutTime: result.occupancy.checkOutTime ?? null,
+      spaceNumber: result.space?.spaceNumber ?? null,
+    });
+  }
+
+  /** Crea el checkout de Mercado Pago de una estadía ya egresada. Si falla, el pago queda pendiente en la billetera */
+  private async startMercadoPagoCheckout(
+    userId: string,
+    occupancyId: string,
+    done: {
+      vehiclePlate: string | null;
+      amountCents: number;
+      checkOutTime: Date | string | null;
+      spaceNumber: string | null;
+    } | null,
+  ) {
+    try {
+      const mp = await this.mercadoPago.start(
+        userId,
+        ObligationType.OCCUPANCY,
+        occupancyId,
+      );
+      return {
+        status: 'REDIRECT' as const,
+        redirectUrl: mp.redirectUrl,
+        paymentId: mp.paymentId,
+        occupancyId,
+        vehiclePlate: done?.vehiclePlate ?? null,
+        amountCents: done?.amountCents ?? 0,
+        checkOutTime: done?.checkOutTime ?? null,
+        spaceNumber: done?.spaceNumber ?? null,
+      };
+    } catch (err) {
+      this.logger.error(
+        `Salida registrada pero no se pudo iniciar Mercado Pago (estadía ${occupancyId}): ${(err as Error).message}`,
+      );
+      return {
+        status: 'PENDING_PAYMENT' as const,
+        redirectUrl: null,
+        paymentId: null,
+        occupancyId,
+        vehiclePlate: done?.vehiclePlate ?? null,
+        amountCents: done?.amountCents ?? 0,
+        checkOutTime: done?.checkOutTime ?? null,
+        spaceNumber: done?.spaceNumber ?? null,
+      };
+    }
   }
 
   /**

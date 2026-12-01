@@ -62,6 +62,18 @@ export interface WalletCheckoutResult {
   spaceNumber: string | null;
 }
 
+/** Salida pagando con Mercado Pago: el backend registra la salida y devuelve a dónde redirigir */
+export interface MercadoPagoCheckoutResult {
+  status: 'REDIRECT' | 'PENDING_PAYMENT' | 'COVERED';
+  redirectUrl: string | null;
+  paymentId: string | null;
+  occupancyId: string | null;
+  vehiclePlate: string | null;
+  amountCents: number;
+  checkOutTime: string | null;
+  spaceNumber: string | null;
+}
+
 /** Cotización para el personal antes de confirmar el egreso */
 export interface StaffCheckoutQuote extends CheckoutMatch {
   parkingLotId: string;
