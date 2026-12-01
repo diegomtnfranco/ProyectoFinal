@@ -11,7 +11,6 @@ export interface ParkingData {
   is_active: boolean;
   image_url: string;
   total_spaces?: number;
-  settings: { allowOnlineReservations: boolean; };
 }
 
 interface ParkingSettingsFormProps {
@@ -45,18 +44,17 @@ const ParkingSettingsForm = ({ parkingData, onCancel, onManageSpaces }: ParkingS
   // (la imagen se sube y guarda al instante, aparte).
   const isDirty =
     formData.name !== parkingData.name ||
-    formData.is_active !== parkingData.is_active ||
-    formData.settings.allowOnlineReservations !== parkingData.settings.allowOnlineReservations;
+    formData.is_active !== parkingData.is_active;
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!isDirty || loading) return;
     setLoading(true);
     try {
+      // La configuración de reservas se guarda aparte, en "Reservas del estacionamiento"
       await updateParkingLot(String(parkingData.id), {
         name: formData.name,
         isActive: formData.is_active,
-        settings: formData.settings
       });
       showSuccess("Configuración guardada correctamente");
       onCancel();
@@ -193,18 +191,6 @@ const ParkingSettingsForm = ({ parkingData, onCancel, onManageSpaces }: ParkingS
                   type="checkbox"
                   checked={formData.is_active}
                   onChange={(e) => setFormData({...formData, is_active: e.target.checked})}
-                  className={CHECKBOX}
-                />
-              </label>
-              <label className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3 transition-colors hover:bg-blue-50/40">
-                <span className="text-sm text-gray-900">Permitir reservas online</span>
-                <input
-                  type="checkbox"
-                  checked={formData.settings.allowOnlineReservations}
-                  onChange={(e) => setFormData({
-                    ...formData, 
-                    settings: { ...formData.settings, allowOnlineReservations: e.target.checked }
-                  })}
                   className={CHECKBOX}
                 />
               </label>

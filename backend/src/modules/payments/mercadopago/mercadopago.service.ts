@@ -102,6 +102,7 @@ export class MercadoPagoService implements OnModuleInit {
       this.dataSource.transaction(async (manager) => {
         const obligation = await this.resolver.resolve(manager, type, id);
         this.resolver.assertPayer(obligation, userId);
+        this.resolver.assertNotWalletOnly(obligation);
         this.resolver.assertSomethingToPay(obligation);
 
         // Si el mismo cliente ya tiene un checkout vigente, se reutiliza (doble clic, recarga)

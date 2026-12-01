@@ -3,6 +3,8 @@ export const PaymentStatus = {
   APPROVED: 'APPROVED',
   REJECTED: 'REJECTED',
   CANCELLED: 'CANCELLED',
+  /** Seña devuelta a la billetera (reserva rechazada o sin respuesta del estacionamiento). Una sola vez */
+  REFUNDED: 'REFUNDED',
 } as const;
 export type PaymentStatusValue = (typeof PaymentStatus)[keyof typeof PaymentStatus];
 
@@ -17,13 +19,15 @@ export type PaymentMethodValue = (typeof PaymentMethod)[keyof typeof PaymentMeth
 export const ObligationType = {
   RESERVATION: 'RESERVATION',
   OCCUPANCY: 'OCCUPANCY',
+  /** Saldo de una reserva por jornadas vencida sin ingreso: total de los días menos la seña */
+  RES_BALANCE: 'RES_BALANCE',
 } as const;
 export type ObligationTypeValue = (typeof ObligationType)[keyof typeof ObligationType];
 
 export const WalletTxType = { CREDIT: 'CREDIT', DEBIT: 'DEBIT' } as const;
 export type WalletTxTypeValue = (typeof WalletTxType)[keyof typeof WalletTxType];
 
-export const WalletTxKind = { DEMO_TOPUP: 'DEMO_TOPUP', PAYMENT: 'PAYMENT' } as const;
+export const WalletTxKind = { DEMO_TOPUP: 'DEMO_TOPUP', PAYMENT: 'PAYMENT', REFUND: 'REFUND' } as const;
 export type WalletTxKindValue = (typeof WalletTxKind)[keyof typeof WalletTxKind];
 
 export const PAYMENTS_TIMEZONE = 'America/Argentina/Buenos_Aires';
@@ -32,8 +36,12 @@ export const WALLET_CURRENCY = 'ARS';
 /** Estados que ocupan la obligación (índice único parcial en payments) */
 export const ACTIVE_STATUSES: PaymentStatusValue[] = [PaymentStatus.PENDING, PaymentStatus.APPROVED];
 
-export const obligationKey = (type: ObligationTypeValue, id: string) =>
-  `${type === ObligationType.RESERVATION ? 'reservation' : 'occupancy'}:${id}`;
+const OBLIGATION_KEY_PREFIX: Record<ObligationTypeValue, string> = {
+  RESERVATION: 'reservation',
+  OCCUPANCY: 'occupancy',
+  RES_BALANCE: 'reservation-balance',
+};
+export const obligationKey = (type: ObligationTypeValue, id: string) => `${OBLIGATION_KEY_PREFIX[type]}:${id}`;
 
 export const walletLimits = () => ({
   minTopUpCents: Number(process.env.WALLET_TOPUP_MIN_CENTS || 10_000), // $100
@@ -48,4 +56,6 @@ export const PaymentErrorCode = {
   NOTHING_TO_PAY: 'NOTHING_TO_PAY',
   NOT_PAYABLE: 'NOT_PAYABLE',
   MP_DISABLED: 'MP_DISABLED',
+  /** La seña de una reserva por jornadas solo se paga con la billetera */
+  WALLET_ONLY: 'WALLET_ONLY',
 } as const;

@@ -178,6 +178,9 @@ function PaymentDialog({ target, onClose, onPaid }: Props & { target: PaymentTar
           {target.obligationType === 'RESERVATION' && (
             <p className="text-xs text-gray-500">Las reservas pagadas no tienen reintegro si se cancelan.</p>
           )}
+          {target.obligationType === 'RES_BALANCE' && (
+            <p className="text-xs text-gray-500">Saldo de una reserva que venció sin ingreso: total de las jornadas menos la seña.</p>
+          )}
         </div>
 
         <footer className="flex gap-2 border-t border-gray-100 p-4">

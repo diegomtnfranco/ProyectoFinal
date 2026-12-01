@@ -5,6 +5,7 @@ import ParkingSettingsForm, { type ParkingData } from './ParkingSettingsForm';
 import SpaceManagementModal from './components/SpaceManagementModal';
 import ParkingProfileSection from './parking-profile/ParkingProfileSection';
 import NightPolicyCard from './parking-profile/NightPolicyCard';
+import ReservationSettingsCard from './parking-profile/ReservationSettingsCard';
 import SettingsSection from './parking-profile/SettingsSection';
 import { ArrowLeft } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
@@ -57,10 +58,8 @@ const ParkingSettingsPage = () => {
     is_active: currentParkingLot.isActive ?? true,
     image_url: (currentParkingLot as any).imageUrl ?? "",
     total_spaces: currentParkingLot.stats?.totalSpaces ?? 0,
-    settings: {
-      allowOnlineReservations: (currentParkingLot as any).settings?.allowOnlineReservations ?? false
-    }
   };
+  const lotSettings = (currentParkingLot as any).settings ?? {};
 
   return (
     <div className="w-full">
@@ -96,7 +95,20 @@ const ParkingSettingsPage = () => {
         />
       </SettingsSection>
 
-      {/* 2 · Tarifa nocturna */}
+      {/* 2 · Reservas del estacionamiento */}
+      <SettingsSection
+        id="reservations"
+        title="Reservas del estacionamiento"
+        description="Reservas online, seña y pago por jornada de cada tipo de vehículo."
+      >
+        <ReservationSettingsCard
+          parkingLotId={currentParkingLot.id}
+          allowOnlineReservations={lotSettings.allowOnlineReservations ?? false}
+          reservationDepositAmount={lotSettings.reservationDepositAmount ?? null}
+        />
+      </SettingsSection>
+
+      {/* 3 · Tarifa nocturna */}
       <SettingsSection
         id="night"
         title="Tarifa nocturna"
@@ -105,7 +117,7 @@ const ParkingSettingsPage = () => {
         <NightPolicyCard parkingLotId={currentParkingLot.id} />
       </SettingsSection>
 
-      {/* 3 · Servicios: información pública, características y servicios */}
+      {/* 4 · Servicios: información pública, características y servicios */}
       <SettingsSection
         id="services"
         title="Servicios"

@@ -35,3 +35,29 @@ export function formatDuration(hours: number): string {
   if (!days) return `${rest} h`;
   return `${days} ${days === 1 ? 'día' : 'días'}${rest ? ` ${rest} h` : ''}`;
 }
+
+/**
+ * Horas en punto ('HH:00') dentro de la jornada [apertura, cierre].
+ * - arrival: desde la apertura hasta una hora antes del cierre.
+ * - departure: desde una hora después de la apertura hasta el cierre.
+ * Si el cierre es <= que la apertura, la jornada cruza la medianoche (o dura 24 h).
+ */
+export function hourOptions(openTime: string, closeTime: string, kind: 'arrival' | 'departure'): string[] {
+  const toMin = (v: string) => {
+    const m = /^(\d{1,2}):(\d{2})/.exec(v ?? '');
+    return m ? Number(m[1]) * 60 + Number(m[2]) : null;
+  };
+  const open = toMin(openTime);
+  let close = toMin(closeTime);
+  if (open === null || close === null) return [];
+  if (close <= open) close += 24 * 60;
+  const first = Math.ceil(open / 60) + (kind === 'departure' ? 1 : 0);
+  const last = Math.floor(close / 60) - (kind === 'arrival' ? 1 : 0);
+  const out: string[] = [];
+  for (let h = first; h <= last; h++) {
+    // jornada de 24 h: la salida a la misma hora de la apertura sería la jornada siguiente
+    if (kind === 'departure' && close - open === 24 * 60 && h * 60 >= open + 24 * 60) continue;
+    out.push(`${String(h % 24).padStart(2, '0')}:00`);
+  }
+  return out;
+}

@@ -56,6 +56,7 @@ export class RatesService {
       parkingLotId: createDto.parkingLotId,
       vehicleType: createDto.vehicleType,
       pricePerHour: createDto.pricePerHour,
+      pricePerDay: createDto.pricePerDay ? createDto.pricePerDay : null,
       rateType: createDto.rateType,
       startTime: createDto.startTime,
       endTime: createDto.endTime,
@@ -150,6 +151,18 @@ async findApplicableRate(
 
 
 
+  /**
+   * Precio por jornada para reservas anticipadas. Se toma de la tarifa activa
+   * general (sin rango horario) del tipo de vehículo, o de la primera que lo tenga.
+   */
+  async findDailyPrice(parkingLotId: string, vehicleType: VehicleType): Promise<{ rate: Rate; pricePerDay: number } | null> {
+    const rates = await this.rateRepository.find({ where: { parkingLotId, vehicleType, isActive: true } });
+    const withDaily = rates
+      .filter(r => r.pricePerDay !== null && r.pricePerDay !== undefined && Number(r.pricePerDay) > 0)
+      .sort((a, b) => Number(!!a.startTime) - Number(!!b.startTime));
+    return withDaily[0] ? { rate: withDaily[0], pricePerDay: Number(withDaily[0].pricePerDay) } : null;
+  }
+
   async update(id: string, updateDto: UpdateRateDto, userId: string, userRole: string): Promise<Rate> {
     const rate = await this.findOne(id);
 
@@ -168,6 +181,9 @@ async findApplicableRate(
 
     // Desactivar por PATCH (isActive: false) cuenta como baja en el historial
     const wasDeactivated = rate.isActive && updated.isActive === false;
+    // El historial registra el precio por hora: cambiar solo el precio por jornada no genera entrada
+    const onlyDailyPrice = Object.keys(updateDto).every(k => k === 'pricePerDay');
+    if (onlyDailyPrice && !wasDeactivated) return updated;
     await this.rateHistory?.recordChange({
       action: wasDeactivated ? RateChangeAction.DELETED : RateChangeAction.UPDATED,
       rate: updated,

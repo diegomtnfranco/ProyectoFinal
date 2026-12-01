@@ -1,7 +1,7 @@
 // frontend/src/stores/reservationStore.ts
 import { create } from 'zustand';
 import { reservationsService } from '../services/reservations.service';
-import type { Reservation, CreateReservationDto } from '../types/parking.types';
+import type { Reservation, CreateReservationDto, CreateReservationResult } from '../types/parking.types';
 import type { ReservationStatusType } from '../types/auth.types';
 interface ReservationsState {
   // Estado
@@ -15,7 +15,9 @@ interface ReservationsState {
   // Acciones
   fetchMyReservations: () => Promise<void>;
   fetchParkingReservations: (parkingLotId: string) => Promise<void>;
-  createReservation: (data: CreateReservationDto) => Promise<Reservation>;
+  createReservation: (data: CreateReservationDto) => Promise<CreateReservationResult>;
+  /** Reintenta el pago de la seña con la billetera (reservas pendientes de pago) */
+  payDeposit: (id: string) => Promise<CreateReservationResult>;
   cancelReservation: (id: string) => Promise<void>;
   confirmReservation: (id: string) => Promise<void>;
   cancelByParking: (id: string, reason?: string) => Promise<void>;
@@ -62,15 +64,30 @@ export const useReservationsStore = create<ReservationsState>((set, get) => ({
   createReservation: async (data) => {
     set({ isLoading: true, error: null });
     try {
-      const newReservation = await reservationsService.create(data);
+      const result = await reservationsService.create(data);
       set((state) => ({
-        myReservations: [newReservation, ...state.myReservations],
+        myReservations: [result.reservation, ...state.myReservations.filter(r => r.id !== result.reservation.id)],
         isLoading: false,
       }));
       get().calculateTotalSpent();
-      return newReservation;
+      return result;
     } catch (error) {
       set({ error: error as string, isLoading: false });
+      throw error;
+    }
+  },
+
+  // Pagar la seña pendiente (cliente)
+  payDeposit: async (id) => {
+    set({ error: null });
+    try {
+      const result = await reservationsService.payDeposit(id);
+      set((state) => ({
+        myReservations: state.myReservations.map(r => (r.id === id ? result.reservation : r)),
+      }));
+      return result;
+    } catch (error) {
+      set({ error: error as string });
       throw error;
     }
   },
@@ -81,8 +98,9 @@ export const useReservationsStore = create<ReservationsState>((set, get) => ({
     try {
       const cancelled = await reservationsService.cancelByClient(id);
       set((state) => ({
-        myReservations: state.myReservations.map(r => r.id === id ? cancelled : r),
-        parkingReservations: state.parkingReservations.map(r => r.id === id ? cancelled : r),
+        // se conservan los datos de la seña, que la respuesta de la cancelación no incluye
+        myReservations: state.myReservations.map(r => r.id === id ? { ...r, ...cancelled } : r),
+        parkingReservations: state.parkingReservations.map(r => r.id === id ? { ...r, ...cancelled } : r),
         isLoading: false,
       }));
     } catch (error) {
@@ -97,7 +115,7 @@ export const useReservationsStore = create<ReservationsState>((set, get) => ({
     try {
       const confirmed = await reservationsService.confirm(id);
       set((state) => ({
-        parkingReservations: state.parkingReservations.map(r => r.id === id ? confirmed : r),
+        parkingReservations: state.parkingReservations.map(r => r.id === id ? { ...r, ...confirmed } : r),
         isLoading: false,
       }));
     } catch (error) {
@@ -112,7 +130,7 @@ export const useReservationsStore = create<ReservationsState>((set, get) => ({
     try {
       const cancelled = await reservationsService.cancelByParking(id, reason);
       set((state) => ({
-        parkingReservations: state.parkingReservations.map(r => r.id === id ? cancelled : r),
+        parkingReservations: state.parkingReservations.map(r => r.id === id ? { ...r, ...cancelled } : r),
         isLoading: false,
       }));
     } catch (error) {

@@ -27,6 +27,10 @@ export class Rate {
   @Column({ name: 'price_per_hour', type: 'decimal', precision: 10, scale: 2 })
   pricePerHour!: number;
 
+  /** Precio por jornada completa para reservas anticipadas (opcional; sin precio no se puede reservar) */
+  @Column({ name: 'price_per_day', type: 'decimal', precision: 10, scale: 2, nullable: true })
+  pricePerDay?: number | null;
+
   @Column({ type: 'enum', enum: RateType, default: RateType.HOURLY })
   rateType!: RateType;
 

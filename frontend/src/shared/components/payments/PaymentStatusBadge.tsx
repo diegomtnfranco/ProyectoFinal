@@ -1,4 +1,4 @@
-import { Ban, CheckCircle2, CircleDashed, Clock, ShieldCheck, XCircle } from 'lucide-react';
+import { Ban, CheckCircle2, CircleDashed, Clock, RotateCcw, ShieldCheck, XCircle } from 'lucide-react';
 import type { PaymentSummaryStatus } from '../../../types/payments.types';
 import { statusStyle } from './payment.utils';
 
@@ -7,6 +7,7 @@ const icons = {
   PENDING: Clock,
   REJECTED: XCircle,
   CANCELLED: Ban,
+  REFUNDED: RotateCcw,
   NONE: CircleDashed,
   COVERED: ShieldCheck,
 } as const;

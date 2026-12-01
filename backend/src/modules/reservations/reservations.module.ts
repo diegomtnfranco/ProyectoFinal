@@ -9,12 +9,15 @@ import { RatesModule } from '../rates/rates.module';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { WebsocketModule } from '../websocket/websocket.module';
 import { ParkingLot } from '../parking-lots/entities/parking-lot.entity';
+import { ClientVehicle } from '../client-vehicles/entities/client-vehicle.entity';
+import { PaymentsModule } from '../payments/payments.module';
 @Module({
   imports: [
-    TypeOrmModule.forFeature([Reservation, Space, ClientProfile, ParkingLot]), 
+    TypeOrmModule.forFeature([Reservation, Space, ClientProfile, ParkingLot, ClientVehicle]),
     RatesModule,
     NotificationsModule,
     WebsocketModule,
+    PaymentsModule,
     
   ],
   controllers: [ReservationsController],

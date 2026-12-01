@@ -59,8 +59,8 @@ export class ParkingLot {
     blockSpaceHoursBefore: number;
     maxReservationHours?: number;
     maxAdvanceDays?: number;
-    /** % de descuento para reservas programadas (>= 24 h de anticipación). Default 10 */
-    scheduledReservationDiscountPercent?: number;
+    /** Seña fija (ARS) que se abona con la billetera al reservar. Sin seña (> 0) no se aceptan reservas online */
+    reservationDepositAmount?: number;
   };
 
    @Column({ name: 'check_in_token', nullable: true, unique: true })

@@ -53,7 +53,12 @@ function ReservationPanel({ className = '' }: ReservationPanelProps) {
   };
 
   const handleReject = async (id: string) => {
-    if (confirm('¿Rechazar esta reserva?')) {
+    const reservation = parkingReservations.find(r => r.id === id);
+    const message =
+      reservation?.billingMode === 'daily' && reservation.depositStatus === 'paid'
+        ? '¿Rechazar esta reserva? La seña se devuelve a la billetera del cliente.'
+        : '¿Rechazar esta reserva?';
+    if (confirm(message)) {
       setActionLoadingId(id);
       try {
         await cancelByParking(id, 'Rechazada por el estacionamiento');
@@ -145,12 +150,43 @@ function ReservationPanel({ className = '' }: ReservationPanelProps) {
             </div>
 
             <div className="mt-3 space-y-1 text-xs sm:text-sm text-slate-600">
-              <p>
-                Inicio: <span className="font-medium ml-1">{formatTime(reservation.startTime)}</span>
-              </p>
-              <p>
-                Fin: <span className="font-medium ml-1">{formatTime(reservation.endTime)}</span>
-              </p>
+              {reservation.billingMode === 'daily' ? (
+                <>
+                  <p>
+                    Jornadas:{' '}
+                    <span className="font-medium ml-1">
+                      {formatDate(reservation.startTime)}
+                      {reservation.days && reservation.days > 1 ? ` al ${reservation.endDate?.slice(8, 10)}/${reservation.endDate?.slice(5, 7)}` : ''}
+                      {' '}({reservation.days ?? 1})
+                    </span>
+                  </p>
+                  {(reservation.arrivalHour || reservation.departureHour) && (
+                    <p>
+                      Horario aprox.:{' '}
+                      <span className="font-medium ml-1">
+                        {reservation.arrivalHour ?? '—'} a {reservation.departureHour ?? '—'}
+                      </span>
+                    </p>
+                  )}
+                  {reservation.depositAmount != null && (
+                    <p>
+                      Seña:{' '}
+                      <span className="font-medium ml-1">
+                        ${reservation.depositAmount} {reservation.depositStatus === 'paid' ? '(abonada)' : reservation.depositStatus === 'refunded' ? '(devuelta)' : ''}
+                      </span>
+                    </p>
+                  )}
+                </>
+              ) : (
+                <>
+                  <p>
+                    Inicio: <span className="font-medium ml-1">{formatTime(reservation.startTime)}</span>
+                  </p>
+                  <p>
+                    Fin: <span className="font-medium ml-1">{formatTime(reservation.endTime)}</span>
+                  </p>
+                </>
+              )}
               <p>
                 Espacio: <span className="font-medium ml-1">{reservation.spaceNumber}</span>
               </p>

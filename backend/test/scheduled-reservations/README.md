@@ -1,4 +1,4 @@
-# E2E: reservas programadas (Clientes: Sistema de Reservas)
+# E2E: reservas anticipadas por vehículo y jornada
 
 Levanta la `AppModule` completa contra un PostgreSQL real temporal. No forma
 parte de `npm test` y **no agrega dependencias al `package.json`**.
@@ -13,9 +13,13 @@ kill %1
 ```
 
 Cubre:
-- `GET /api/reservations/availability/:lotId` (público): solo horas en punto, futuras,
-  >= 1 h desde ahora, dentro del horario de atención; marca las programadas (>= 24 h).
-- `GET /api/reservations/availability/:lotId/exits`: egresos dentro del horario, con precio.
-- `POST /api/reservations`: tarifa diferencial en reservas programadas, espacio asegurado
-  para todo el intervalo, rechazo de minutos / fuera de horario / sin espacio.
-- Descuento configurable por estacionamiento (`settings.scheduledReservationDiscountPercent`).
+- `GET /api/reservations/availability/:lotId` (público): fechas futuras con precio por jornada y seña;
+  sin seña configurada no se aceptan reservas. Sin descuento por reserva programada.
+- `GET /api/reservations/availability/:lotId/exits`: fechas de egreso con la cantidad de días y el total.
+- `POST /api/reservations`: solo con un vehículo propio (sin patente ni tipo manual), validación de fechas
+  y horarios aproximados, superposición del mismo vehículo, competencia por el último espacio.
+- Seña con billetera: pendiente de pago sin saldo, pago único con reintentos en paralelo,
+  sin Mercado Pago, devolución única al rechazar o vencer sin respuesta, sin devolución si cancela el cliente.
+- Vencimiento de la última jornada sin ingreso: saldo total (días − seña) en "Pendientes".
+- La reserva no crea ocupaciones ni cambia el estado físico de los espacios; un ingreso QR de hoy
+  no consume una reserva de otra fecha.

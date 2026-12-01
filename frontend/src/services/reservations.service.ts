@@ -2,6 +2,7 @@ import { api } from './api';
 import type {
   Reservation,
   CreateReservationDto,
+  CreateReservationResult,
   UpdateReservationDto,
   FilterReservationsDto,
   ReservationAvailability,
@@ -10,15 +11,24 @@ import type {
 
 export const reservationsService = {
   /**
-   * Crear reserva (cliente)
+   * Crear reserva por jornadas con un vehículo del perfil (cliente).
+   * El backend intenta cobrar la seña con la billetera y devuelve el resultado.
    */
-  async create(data: CreateReservationDto): Promise<Reservation> {
-    const response = await api.post<Reservation>('/reservations', data);
+  async create(data: CreateReservationDto): Promise<CreateReservationResult> {
+    const response = await api.post<CreateReservationResult>('/reservations', data);
     return response.data;
   },
 
   /**
-   * Horarios de ingreso habilitados (solo futuros, horas en punto, dentro del horario de atención)
+   * Pagar (o reintentar) la seña de una reserva pendiente de pago con la billetera
+   */
+  async payDeposit(id: string): Promise<CreateReservationResult> {
+    const response = await api.post<CreateReservationResult>(`/reservations/${id}/deposit`);
+    return response.data;
+  },
+
+  /**
+   * Fechas de ingreso habilitadas (futuras, con espacio libre la jornada completa), precio por jornada y seña
    */
   async getAvailability(parkingLotId: string, vehicleType: string): Promise<ReservationAvailability> {
     const response = await api.get<ReservationAvailability>(`/reservations/availability/${parkingLotId}`, {
@@ -28,11 +38,11 @@ export const reservationsService = {
   },
 
   /**
-   * Horarios de egreso posibles para el ingreso elegido (con precio estimado)
+   * Fechas de egreso posibles para la fecha de ingreso elegida (con jornadas e importe total)
    */
-  async getExitOptions(parkingLotId: string, vehicleType: string, startTime: string): Promise<ReservationExitOptions> {
+  async getExitOptions(parkingLotId: string, vehicleType: string, startDate: string): Promise<ReservationExitOptions> {
     const response = await api.get<ReservationExitOptions>(`/reservations/availability/${parkingLotId}/exits`, {
-      params: { vehicleType, startTime },
+      params: { vehicleType, startDate },
     });
     return response.data;
   },

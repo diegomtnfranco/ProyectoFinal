@@ -133,6 +133,8 @@ export class PaymentsService {
           }),
         );
         await this.wallet.debitLocked(manager, wallet, payment.amountCents, payment.id, payment.concept, idempotencyKey ?? null);
+        // 5. Efecto sobre la obligación (seña: la reserva pasa a esperar la confirmación del dueño)
+        await this.resolver.applyApproved(manager, obligation);
         await this.logEvent(manager, payment.id, 'WALLET', 'APPROVED', { amountCents: payment.amountCents });
         return { payment, replayed: false, walletBalanceCents: wallet.balanceCents };
       }),
@@ -153,6 +155,7 @@ export class PaymentsService {
       this.dataSource.transaction(async (manager) => {
         const obligation = await this.resolver.resolve(manager, type, id);
         await this.access.assertStaff(obligation.parkingLotId, user);
+        this.resolver.assertNotWalletOnly(obligation);
         this.resolver.assertSomethingToPay(obligation);
         await this.releaseObligation(manager, obligation.key, 'PRESENTIAL');
 
@@ -175,6 +178,55 @@ export class PaymentsService {
     return this.toView(payment);
   }
 
+  // ======================================================== devolución de la seña
+  /**
+   * Devuelve a la billetera del cliente la seña aprobada de una reserva por jornadas.
+   * Se llama dentro de la transacción que rechaza o vence la reserva.
+   * Una sola vez: el pago pasa a REFUNDED y el crédito usa una clave de idempotencia única.
+   * Devuelve el importe devuelto en centavos (0 si no había nada para devolver).
+   */
+  async refundReservationDeposit(manager: EntityManager, reservationId: string, reason: string): Promise<number> {
+    const payment = await manager.findOne(Payment, {
+      where: { obligationKey: obligationKey(ObligationType.RESERVATION, reservationId), status: PaymentStatus.APPROVED },
+      lock: { mode: 'pessimistic_write' },
+    });
+    if (!payment) return 0;
+    if (payment.method !== PaymentMethod.WALLET || !payment.payerUserId) {
+      await this.logEvent(manager, payment.id, 'WALLET', 'REFUND_SKIPPED', { reason, method: payment.method });
+      return 0;
+    }
+    const { id: walletId } = await this.wallet.getOrCreate(payment.payerUserId, manager);
+    const wallet = await this.wallet.lock(manager, walletId);
+    const tx = await this.wallet.creditRefundLocked(
+      manager,
+      wallet,
+      payment.amountCents,
+      payment.id,
+      `Devolución de ${payment.concept}`,
+      `refund:${payment.obligationKey}`,
+    );
+    payment.status = PaymentStatus.REFUNDED;
+    payment.statusDetail = reason.slice(0, 80);
+    await manager.save(payment);
+    await this.logEvent(manager, payment.id, 'WALLET', tx ? 'REFUNDED' : 'REFUND_ALREADY_DONE', {
+      reason,
+      amountCents: payment.amountCents,
+    });
+    return tx ? payment.amountCents : 0;
+  }
+
+  /** Estado de la seña de varias reservas (para "Mis reservas" y el panel del dueño) */
+  async depositSummaries(reservationIds: string[]): Promise<Map<string, { status: PaymentStatusValue; amountCents: number }>> {
+    const result = new Map<string, { status: PaymentStatusValue; amountCents: number }>();
+    if (!reservationIds.length) return result;
+    const keys = reservationIds.map((id) => obligationKey(ObligationType.RESERVATION, id));
+    const rows = await this.payments.find({
+      where: { obligationKey: In(keys), status: In([PaymentStatus.APPROVED, PaymentStatus.REFUNDED]) },
+    });
+    for (const p of rows) if (p.reservationId) result.set(p.reservationId, { status: p.status, amountCents: p.amountCents });
+    return result;
+  }
+
   // ======================================================== consultas del cliente
 
   async listMine(userId: string, page = 1, limit = 20) {
@@ -194,13 +246,19 @@ export class PaymentsService {
     return this.viewOf(payment, payment.parkingLot?.name ?? null);
   }
 
-  /** Reservas confirmadas y egresos con importe pendiente que el cliente puede pagar */
+  /** Reservas confirmadas, saldos de reservas sin ingreso y egresos con importe pendiente que el cliente puede pagar */
   async listPayable(userId: string): Promise<PayableItem[]> {
     const candidates: { type: ObligationTypeValue; id: string; at: Date }[] = await this.dataSource.query(
       `SELECT 'RESERVATION' AS type, r.id, r.start_time AS at
          FROM reservations r JOIN client_profiles cp ON cp.id = r.client_id
         WHERE cp.user_id = $1 AND r.status = 'confirmed'
+          AND r.billing_mode IS NULL
           AND NOT EXISTS (SELECT 1 FROM payments p WHERE p.obligation_key = 'reservation:' || r.id::text AND p.status = 'APPROVED')
+       UNION ALL
+       SELECT 'RES_BALANCE' AS type, r.id, r.end_time AS at
+         FROM reservations r JOIN client_profiles cp ON cp.id = r.client_id
+        WHERE cp.user_id = $1 AND r.status = 'expired' AND r.no_show = true AND r.billing_mode = 'daily'
+          AND NOT EXISTS (SELECT 1 FROM payments p WHERE p.obligation_key = 'reservation-balance:' || r.id::text AND p.status = 'APPROVED')
        UNION ALL
        SELECT 'OCCUPANCY' AS type, o.id, o.check_out_time AS at
          FROM occupancies o

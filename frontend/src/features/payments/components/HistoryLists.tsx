@@ -80,7 +80,7 @@ export function WalletMovements({ reloadKey }: { reloadKey: number }) {
                   <div className="min-w-0 flex-1">
                     <p className="truncate font-medium text-gray-900">{t.description}</p>
                     <p className="text-xs text-gray-500">
-                      {formatDateTime(t.createdAt)} · {credit ? 'Crédito' : 'Débito'} · {t.kind === 'DEMO_TOPUP' ? 'Carga demo' : 'Pago'}
+                      {formatDateTime(t.createdAt)} · {credit ? 'Crédito' : 'Débito'} · {t.kind === 'DEMO_TOPUP' ? 'Carga demo' : t.kind === 'REFUND' ? 'Devolución' : 'Pago'}
                     </p>
                     <p className="font-mono text-[10px] text-gray-400" title={t.id}>ID {t.id.slice(0, 8)}</p>
                   </div>
@@ -116,7 +116,7 @@ export function PaymentsHistory({ reloadKey }: { reloadKey: number }) {
                 <div className="min-w-0">
                   <p className="font-medium text-gray-900">{p.parkingLotName ?? 'Estacionamiento'}</p>
                   <p className="text-sm text-gray-600">
-                    {p.obligationType === 'RESERVATION' ? 'Reserva' : 'Estadía'}
+                    {p.obligationType === 'RESERVATION' ? (p.concept?.startsWith('Seña') ? 'Seña de reserva' : 'Reserva') : p.obligationType === 'RES_BALANCE' ? 'Saldo de reserva sin ingreso' : 'Estadía'}
                     {p.vehiclePlate && <> · {p.vehiclePlate}</>}
                   </p>
                   <p className="text-xs text-gray-500">{formatDateTime(p.createdAt)} · {methodLabel[p.method]}</p>

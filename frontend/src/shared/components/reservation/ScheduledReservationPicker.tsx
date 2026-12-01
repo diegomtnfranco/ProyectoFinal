@@ -1,25 +1,31 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertCircle, CalendarClock, Clock3, Tag } from 'lucide-react';
+import { AlertCircle, CalendarClock, CalendarRange, Clock3 } from 'lucide-react';
 import ReservationCalendar from './ReservationCalendar';
-import { formatDayLabel, formatDuration, formatShortDate, todayKey } from './schedule.utils';
+import { formatShortDate, hourOptions, todayKey } from './schedule.utils';
 import { reservationsService } from '../../../services/reservations.service';
 import type {
-  EntrySlot,
-  ExitSlot,
   ReservationAvailability,
+  ReservationExitDay,
   ReservationExitOptions,
 } from '../../../types/parking.types';
 
+/** Selección de una reserva por jornadas: fechas obligatorias, horarios aproximados opcionales */
 export interface ScheduledSelection {
-  startTime: string; // ISO
-  endTime: string; // ISO
-  startLabel: string; // 'mié 26/11 · 10:00'
-  endLabel: string;
-  exit: ExitSlot;
+  startDate: string; // 'YYYY-MM-DD'
+  endDate: string;
+  days: number;
+  dailyRate: number;
+  totalAmount: number;
+  depositAmount: number;
+  arrivalHour?: string; // 'HH:00'
+  departureHour?: string;
+  openTime: string;
+  closeTime: string;
 }
 
 interface Props {
   parkingLotId: string;
+  /** Tipo del vehículo registrado elegido (no se elige a mano) */
   vehicleType: string;
   onChange: (selection: ScheduledSelection | null) => void;
 }
@@ -29,104 +35,114 @@ type Step = 'entry' | 'exit';
 const money = (n: number) =>
   n.toLocaleString('es-AR', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
 
+const jornadas = (n: number) => `${n} ${n === 1 ? 'jornada' : 'jornadas'}`;
+
+/**
+ * Reserva anticipada por jornadas completas: el cliente elige la fecha de ingreso y
+ * la de egreso (puede ser el mismo día). El backend devuelve solo fechas habilitadas
+ * y calcula el importe; los horarios de llegada y salida son aproximados y opcionales.
+ */
 function ScheduledReservationPicker({ parkingLotId, vehicleType, onChange }: Props) {
   const [availability, setAvailability] = useState<ReservationAvailability | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-
   const [step, setStep] = useState<Step>('entry');
-  const [entryDay, setEntryDay] = useState('');
-  const [entry, setEntry] = useState<EntrySlot | null>(null);
-
+  const [startDate, setStartDate] = useState('');
   const [exits, setExits] = useState<ReservationExitOptions | null>(null);
   const [exitsLoading, setExitsLoading] = useState(false);
-  const [exitDay, setExitDay] = useState('');
-  const [exit, setExit] = useState<ExitSlot | null>(null);
+  const [exit, setExit] = useState<ReservationExitDay | null>(null);
+  const [arrivalHour, setArrivalHour] = useState('');
+  const [departureHour, setDepartureHour] = useState('');
 
   const timeZone = availability?.timeZone ?? 'America/Argentina/Buenos_Aires';
 
-  // 1) Al abrir se piden SOLO los horarios habilitados.
-  //    El padre remonta el componente (key) cuando cambia el vehículo.
+  // 1) Al abrir se piden solo las fechas habilitadas. El padre remonta el componente
+  //    (key) cuando cambia el vehículo elegido.
   useEffect(() => {
     let cancelled = false;
     reservationsService
       .getAvailability(parkingLotId, vehicleType)
-      .then((data) => {
-        if (cancelled) return;
-        setAvailability(data);
-        setEntryDay(data.days[0]?.date ?? '');
-      })
-      .catch((err) => !cancelled && setError(typeof err === 'string' ? err : 'No se pudieron cargar los horarios'))
+      .then((data) => !cancelled && setAvailability(data))
+      .catch((err) => !cancelled && setError(typeof err === 'string' ? err : 'No se pudieron cargar las fechas'))
       .finally(() => !cancelled && setLoading(false));
     return () => {
       cancelled = true;
     };
   }, [parkingLotId, vehicleType]);
 
-  // 2) Elegido el ingreso, se piden los egresos posibles y se pasa al paso "egreso"
+  // Notifica la selección completa al padre
+  useEffect(() => {
+    if (!availability || !startDate || !exit) {
+      onChange(null);
+      return;
+    }
+    onChange({
+      startDate,
+      endDate: exit.date,
+      days: exit.days,
+      dailyRate: exit.dailyRate,
+      totalAmount: exit.totalAmount,
+      depositAmount: exit.depositAmount,
+      arrivalHour: arrivalHour || undefined,
+      departureHour: departureHour || undefined,
+      openTime: availability.openTime,
+      closeTime: availability.closeTime,
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [availability, startDate, exit, arrivalHour, departureHour]);
+
+  // 2) Elegida la fecha de ingreso se piden los egresos posibles. Por defecto queda
+  //    elegida la misma fecha (una jornada); el cliente puede extender el rango.
   const exitsRequest = useRef(0);
-  const chooseEntry = (slot: EntrySlot) => {
+  const chooseStartDate = (date: string) => {
     const req = ++exitsRequest.current;
-    setEntry(slot);
+    setStartDate(date);
     setExit(null);
     setExits(null);
     setError(null);
+    setDepartureHour('');
     setExitsLoading(true);
     setStep('exit');
-    onChange(null);
     reservationsService
-      .getExitOptions(parkingLotId, vehicleType, slot.startTime)
+      .getExitOptions(parkingLotId, vehicleType, date)
       .then((data) => {
         if (req !== exitsRequest.current) return;
         setExits(data);
-        setExitDay(data.days[0]?.date ?? '');
+        setExit(data.days[0] ?? null);
       })
-      .catch((err) => req === exitsRequest.current && setError(typeof err === 'string' ? err : 'No se pudieron cargar los egresos'))
+      .catch((err) => req === exitsRequest.current && setError(typeof err === 'string' ? err : 'No se pudieron cargar las fechas de egreso'))
       .finally(() => req === exitsRequest.current && setExitsLoading(false));
   };
 
-  const chooseEntryDay = (date: string) => {
-    exitsRequest.current++;
-    setEntryDay(date);
-    setEntry(null);
-    setExits(null);
-    setExit(null);
-    setExitsLoading(false);
-    onChange(null);
+  const chooseEndDate = (date: string) => {
+    const day = exits?.days.find((d) => d.date === date) ?? null;
+    setExit(day);
+    setDepartureHour('');
   };
 
-  const chooseExitDay = (date: string) => {
-    setExitDay(date);
-    setExit(null);
-    onChange(null);
-  };
-
-  const chooseExit = (slot: ExitSlot) => {
-    setExit(slot);
-    if (!entry) return;
-    onChange({
-      startTime: entry.startTime,
-      endTime: slot.endTime,
-      startLabel: `${formatDayLabel(entryDay, timeZone)} · ${entry.label}`,
-      endLabel: `${formatDayLabel(exitDay, timeZone)} · ${slot.label}`,
-      exit: slot,
-    });
-  };
-
-  const entrySlots = useMemo(
-    () => availability?.days.find((d) => d.date === entryDay)?.slots ?? [],
-    [availability, entryDay],
+  const arrivalOptions = useMemo(
+    () => (availability ? hourOptions(availability.openTime, availability.closeTime, 'arrival') : []),
+    [availability],
   );
-  const exitSlots = useMemo(
-    () => exits?.days.find((d) => d.date === exitDay)?.slots ?? [],
-    [exits, exitDay],
-  );
+  const departureOptions = useMemo(() => {
+    if (!availability) return [];
+    const all = hourOptions(availability.openTime, availability.closeTime, 'departure');
+    // mismo día: la salida aproximada tiene que ser posterior a la llegada
+    if (exit && exit.date === startDate && arrivalHour) {
+      const idx = arrivalOptions.indexOf(arrivalHour);
+      return all.filter((h) => {
+        const pos = all.indexOf(h);
+        return pos >= idx; // departure[i] es una hora después de arrival[i]
+      });
+    }
+    return all;
+  }, [availability, exit, startDate, arrivalHour, arrivalOptions]);
 
   if (loading) {
     return (
       <div className="flex items-center gap-3 rounded-2xl border border-gray-200 p-6 text-gray-600">
         <div className="h-5 w-5 animate-spin rounded-full border-2 border-blue-600 border-t-transparent" />
-        Buscando horarios disponibles...
+        Buscando fechas disponibles...
       </div>
     );
   }
@@ -139,18 +155,26 @@ function ScheduledReservationPicker({ parkingLotId, vehicleType, onChange }: Pro
     );
   }
 
-  if (!availability || availability.days.length === 0) {
+  if (availability && !availability.reservable) {
     return (
       <div className="flex items-center gap-3 rounded-2xl border border-amber-200 bg-amber-50 p-4 text-amber-800">
         <AlertCircle size={18} />
-        No hay horarios disponibles para reservar en los próximos {availability?.maxAdvanceDays ?? 15} días.
+        {availability.unavailableReason ?? 'Este estacionamiento no acepta reservas para este vehículo.'}
       </div>
     );
   }
 
-  const discount = availability.scheduledDiscountPercent;
-  const onExitStep = step === 'exit' && !!entry;
-  const calendarDays = onExitStep ? (exits?.days ?? []) : availability.days;
+  if (!availability || availability.days.length === 0) {
+    return (
+      <div className="flex items-center gap-3 rounded-2xl border border-amber-200 bg-amber-50 p-4 text-amber-800">
+        <AlertCircle size={18} />
+        No hay fechas disponibles para reservar en los próximos {availability?.maxAdvanceDays ?? 15} días.
+      </div>
+    );
+  }
+
+  const onExitStep = step === 'exit' && !!startDate;
+  const calendarDates = onExitStep ? (exits?.days ?? []).map((d) => d.date) : availability.days.map((d) => d.date);
 
   return (
     <div className="space-y-4">
@@ -162,11 +186,11 @@ function ScheduledReservationPicker({ parkingLotId, vehicleType, onChange }: Pro
               Ingreso
             </span>
             <span className="block text-base font-bold text-gray-900">
-              {entry ? `${formatShortDate(entryDay)} · ${entry.label}` : '—'}
+              {startDate ? formatShortDate(startDate) : '—'}
             </span>
           </button>
           <span className="flex flex-col items-center px-2 text-xs font-semibold text-blue-700">
-            {exit ? formatDuration(exit.hours) : ''}
+            {exit ? jornadas(exit.days) : ''}
             <span className="mt-1 flex w-16 items-center justify-between">
               <span className="h-1.5 w-1.5 rounded-full bg-blue-600" />
               <span className="h-px flex-1 bg-blue-200" />
@@ -175,123 +199,116 @@ function ScheduledReservationPicker({ parkingLotId, vehicleType, onChange }: Pro
           </span>
           <button
             type="button"
-            disabled={!entry}
+            disabled={!startDate}
             onClick={() => setStep('exit')}
             className="text-right disabled:cursor-not-allowed"
           >
             <span className={`block text-xs ${step === 'exit' ? 'font-semibold text-blue-700' : 'text-gray-500'}`}>
               Egreso
             </span>
-            <span className="block text-base font-bold text-gray-900">
-              {exit ? `${formatShortDate(exitDay)} · ${exit.label}` : '—'}
-            </span>
+            <span className="block text-base font-bold text-gray-900">{exit ? formatShortDate(exit.date) : '—'}</span>
           </button>
         </div>
 
         <p className="mt-4 text-sm font-medium text-gray-700">
-          {onExitStep ? '¿Cuándo salís? (aproximado)' : '¿Cuándo ingresás?'}
+          {onExitStep ? '¿Hasta qué día? (última jornada reservada)' : '¿Qué día ingresás?'}
         </p>
 
         <div className="mt-2 border-t border-gray-100 pt-3">
           {onExitStep && exitsLoading ? (
-            <p className="py-10 text-center text-sm text-gray-500">Calculando egresos posibles...</p>
-          ) : onExitStep && calendarDays.length === 0 ? (
+            <p className="py-10 text-center text-sm text-gray-500">Calculando fechas de egreso...</p>
+          ) : onExitStep && calendarDates.length === 0 ? (
             <p className="py-10 text-center text-sm text-amber-700">
-              No hay egresos disponibles para ese ingreso. Probá con otro horario.
+              No hay fechas de egreso disponibles para ese ingreso. Probá con otro día.
             </p>
           ) : (
             <ReservationCalendar
               key={step}
-              enabledDates={calendarDays.map((d) => d.date)}
+              enabledDates={calendarDates}
               today={todayKey(timeZone)}
-              selected={onExitStep ? exitDay : entryDay}
-              rangeStart={entry ? entryDay : undefined}
-              rangeEnd={exit ? exitDay : undefined}
-              onSelect={onExitStep ? chooseExitDay : chooseEntryDay}
+              selected={onExitStep ? exit?.date : startDate || undefined}
+              rangeStart={startDate || undefined}
+              rangeEnd={exit?.date}
+              onSelect={onExitStep ? chooseEndDate : chooseStartDate}
             />
           )}
+          {error && <p className="mt-2 text-sm text-red-600">{error}</p>}
         </div>
 
-        {/* Horas del día elegido */}
-        {(!onExitStep || (!exitsLoading && calendarDays.length > 0)) && (
-          <div className="mt-4">
-            <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-gray-500">
-              {formatShortDate(onExitStep ? exitDay : entryDay)}
-            </p>
-            <div className="grid grid-cols-4 gap-2">
-              {onExitStep
-                ? exitSlots.map((slot) => (
-                    <button
-                      key={slot.endTime}
-                      type="button"
-                      onClick={() => chooseExit(slot)}
-                      className={`rounded-xl border px-1 py-2 text-sm transition ${
-                        exit?.endTime === slot.endTime
-                          ? 'border-blue-600 bg-blue-600 text-white'
-                          : 'border-gray-200 bg-gray-50 text-gray-700 hover:border-blue-400'
-                      }`}
-                    >
-                      <span className="block font-semibold">{slot.label}</span>
-                      <span className={`block text-[11px] ${exit?.endTime === slot.endTime ? 'text-blue-100' : 'text-gray-500'}`}>
-                        {formatDuration(slot.hours)}
-                      </span>
-                    </button>
-                  ))
-                : entrySlots.map((slot) => (
-                    <button
-                      key={slot.startTime}
-                      type="button"
-                      onClick={() => chooseEntry(slot)}
-                      className={`relative rounded-xl border px-1 py-2.5 text-sm font-semibold transition ${
-                        entry?.startTime === slot.startTime
-                          ? 'border-blue-600 bg-blue-600 text-white'
-                          : 'border-gray-200 bg-gray-50 text-gray-700 hover:border-blue-400'
-                      }`}
-                    >
-                      {slot.label}
-                      {slot.scheduled && discount > 0 && (
-                        <span className="absolute -right-1 -top-2 rounded-full bg-green-600 px-1.5 text-[10px] font-semibold text-white">
-                          -{discount}%
-                        </span>
-                      )}
-                    </button>
-                  ))}
-            </div>
-            {error && <p className="mt-2 text-sm text-red-600">{error}</p>}
+        {/* Horarios aproximados (opcionales e informativos: la tarifa es por jornada completa) */}
+        {startDate && exit && (
+          <div className="mt-4 grid grid-cols-2 gap-3">
+            <label className="text-sm">
+              <span className="mb-1 block font-medium text-gray-700">Llegada aprox. (opcional)</span>
+              <select
+                value={arrivalHour}
+                onChange={(e) => {
+                  setArrivalHour(e.target.value);
+                  setDepartureHour('');
+                }}
+                className="w-full rounded-xl border border-gray-300 p-2.5 focus:outline-none focus:ring-2 focus:ring-blue-500"
+              >
+                <option value="">Sin indicar</option>
+                {arrivalOptions.map((h) => (
+                  <option key={h} value={h}>{h}</option>
+                ))}
+              </select>
+            </label>
+            <label className="text-sm">
+              <span className="mb-1 block font-medium text-gray-700">Salida aprox. (opcional)</span>
+              <select
+                value={departureHour}
+                onChange={(e) => setDepartureHour(e.target.value)}
+                className="w-full rounded-xl border border-gray-300 p-2.5 focus:outline-none focus:ring-2 focus:ring-blue-500"
+              >
+                <option value="">Sin indicar</option>
+                {departureOptions.map((h) => (
+                  <option key={h} value={h}>{h}</option>
+                ))}
+              </select>
+            </label>
           </div>
         )}
 
         <p className="mt-4 flex items-start gap-2 text-xs text-gray-500">
           <CalendarClock size={14} className="mt-0.5 shrink-0" />
-          Atención de {availability.openTime} a {availability.closeTime}. Para hoy, desde{' '}
-          {availability.minLeadMinutes / 60} h en adelante. Con {availability.scheduledThresholdHours} h o más de
-          anticipación: {discount}% off.
+          Se cobra por jornada completa ({availability.openTime} a {availability.closeTime}), todos los días. Podés
+          reservar hasta {availability.maxAdvanceDays} días hacia adelante.
         </p>
       </div>
 
-      {/* RESUMEN */}
-      {entry && exit && (
+      {/* RESUMEN: importe y condiciones antes de confirmar */}
+      {startDate && exit && (
         <div className="mx-auto max-w-md rounded-2xl border border-green-200 bg-green-50 p-4">
           <h3 className="flex items-center gap-2 font-bold text-gray-800">
-            <Clock3 size={18} className="text-green-600" /> Resumen
+            <CalendarRange size={18} className="text-green-600" /> Resumen
           </h3>
           <div className="mt-2 space-y-1 text-sm text-gray-700">
             <p>
-              Tu tarifa empieza a contar: <strong>{formatShortDate(entryDay)} · {entry.label}</strong>
+              Desde <strong>{formatShortDate(startDate)}</strong> hasta <strong>{formatShortDate(exit.date)}</strong> ·{' '}
+              {jornadas(exit.days)}
             </p>
-            <p>
-              Termina aprox.: <strong>{formatShortDate(exitDay)} · {exit.label}</strong>
-            </p>
-            <p>Duración: <strong>{formatDuration(exit.hours)}</strong></p>
-            {exit.scheduled && exit.discountPercent > 0 && (
-              <>
-                <p className="flex items-center gap-1 text-green-700">
-                  <Tag size={14} /> Reserva programada: {exit.discountPercent}% de descuento
-                </p>
-                <p className="text-gray-500 line-through">${money(exit.baseAmount)}</p>
-              </>
+            {(arrivalHour || departureHour) && (
+              <p className="flex items-center gap-1">
+                <Clock3 size={14} />
+                {arrivalHour && <>Llegada aprox. <strong>{arrivalHour}</strong></>}
+                {arrivalHour && departureHour && ' · '}
+                {departureHour && <>Salida aprox. <strong>{departureHour}</strong></>}
+              </p>
             )}
-            <p className="text-lg font-semibold text-green-700">Total estimado: ${money(exit.totalAmount)}</p>
+            <p>
+              Tarifa por jornada: <strong>${money(exit.dailyRate)}</strong> × {exit.days}
+            </p>
+            <p className="text-lg font-semibold text-green-700">Total de la reserva: ${money(exit.totalAmount)}</p>
+            <p className="rounded-xl bg-white/70 p-2 text-gray-700">
+              Seña a pagar ahora con tu billetera: <strong>${money(exit.depositAmount)}</strong>. El resto se abona al
+              retirar el vehículo.
+            </p>
+            <ul className="list-disc space-y-0.5 pl-5 text-xs text-gray-600">
+              <li>El estacionamiento debe confirmar la reserva. Si la rechaza o no responde a tiempo, te devolvemos la seña a la billetera.</li>
+              <li>Si cancelás vos, la seña no se devuelve.</li>
+              <li>Si no ingresás antes del cierre de la última jornada, la reserva vence y se adeuda el total de todos los días (menos la seña).</li>
+            </ul>
           </div>
         </div>
       )}

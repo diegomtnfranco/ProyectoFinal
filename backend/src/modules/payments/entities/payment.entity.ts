@@ -38,7 +38,7 @@ import type { ObligationTypeValue, PaymentMethodValue, PaymentStatusValue } from
 @Check('CHK_payments_amount_positive', '"amount_cents" > 0')
 @Check(
   'CHK_payments_obligation_ref',
-  `("obligation_type" = 'RESERVATION' AND "reservation_id" IS NOT NULL) OR ("obligation_type" = 'OCCUPANCY' AND "occupancy_id" IS NOT NULL)`,
+  `("obligation_type" IN ('RESERVATION', 'RES_BALANCE') AND "reservation_id" IS NOT NULL) OR ("obligation_type" = 'OCCUPANCY' AND "occupancy_id" IS NOT NULL)`,
 )
 export class Payment {
   /** También se usa como external_reference en Mercado Pago */
@@ -65,7 +65,7 @@ export class Payment {
   @Column({ name: 'occupancy_id', type: 'uuid', nullable: true })
   occupancyId!: string | null;
 
-  /** reservation:<id> | occupancy:<id> */
+  /** reservation:<id> | occupancy:<id> | reservation-balance:<id> */
   @Column({ name: 'obligation_key', type: 'varchar', length: 60 })
   obligationKey!: string;
 

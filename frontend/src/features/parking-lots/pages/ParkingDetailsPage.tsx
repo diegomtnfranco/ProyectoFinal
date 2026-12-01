@@ -1,35 +1,45 @@
 import { useEffect, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
-import { 
-  MapPin, 
-  Clock3, 
-  CircleDot, 
-  Car, 
-  Navigation, 
-  AlertCircle, 
+import {
+  MapPin,
+  Clock3,
+  CircleDot,
+  Car,
+  Navigation,
+  AlertCircle,
   ChevronLeft,
   DollarSign,
   Calendar,
   CheckCircle2,
-  Tag,
+  Wallet,
 } from 'lucide-react';
-import { useParkingLotsStore } from '../../../stores/parkingStore';
 import { useReservationsStore } from '../../../stores/reservationStore';
 import { useAuthStore } from '../../../stores/authStore';
+import { useClientVehiclesStore } from '../../../stores/clientVehiclesStore';
 import { useToast } from '../../../shared/hooks/useToast';
-import { VehicleType, type UserVehicleType } from '../../../types/auth.types';
+import { UserRole } from '../../../types/auth.types';
 import ParkingPublicInfo from '../components/ParkingPublicInfo';
 import ScheduledReservationPicker, {
   type ScheduledSelection,
 } from '../../../shared/components/reservation/ScheduledReservationPicker';
-import type { Reservation } from '../../../types/parking.types';
+import { formatShortDate } from '../../../shared/components/reservation/schedule.utils';
+import type { CreateReservationResult } from '../../../types/parking.types';
+
+const money = (n: number) => n.toLocaleString('es-AR', { maximumFractionDigits: 2 });
 
 function ParkingDetailsPage() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const { user } = useAuthStore();
-  const { createReservation, isLoading: isCreatingReservation } = useReservationsStore();
+  const { createReservation, payDeposit, isLoading: isCreatingReservation } = useReservationsStore();
   const { showSuccess, showError } = useToast();
+
+  // Vehículos registrados del cliente (Perfil > Mi vehículo)
+  const isClient = user?.role === UserRole.CLIENT;
+  const vehicles = useClientVehiclesStore((s) => s.vehicles);
+  const vehiclesStatus = useClientVehiclesStore((s) => s.status);
+  const vehiclesOwner = useClientVehiclesStore((s) => s.userId);
+  const loadVehicles = useClientVehiclesStore((s) => s.load);
 
   // Estados del parking
   const [parking, setParking] = useState<any>(null);
@@ -38,14 +48,12 @@ function ParkingDetailsPage() {
   const [rates, setRates] = useState<any[]>([]);
   const [availability, setAvailability] = useState({ total: 0, available: 0, occupied: 0, reserved: 0 });
 
-  // Estados del formulario
-  const [vehicleType, setVehicleType] = useState<string>('car');
-  const [vehiclePlate, setVehiclePlate] = useState('');
-  // Reserva programada: el sistema devuelve solo horarios habilitados
+  // Formulario: vehículo del perfil + fechas habilitadas
+  const [vehicleId, setVehicleId] = useState<string>('');
   const [showSchedule, setShowSchedule] = useState(false);
   const [selection, setSelection] = useState<ScheduledSelection | null>(null);
-  const [createdReservation, setCreatedReservation] = useState<Reservation | null>(null);
-  const [validationErrors, setValidationErrors] = useState<{ [key: string]: string }>({});
+  const [result, setResult] = useState<CreateReservationResult | null>(null);
+  const [isPayingDeposit, setIsPayingDeposit] = useState(false);
 
   // Cargar datos del parking
   useEffect(() => {
@@ -58,19 +66,16 @@ function ParkingDetailsPage() {
 
       try {
         setIsLoading(true);
-        // Usar el endpoint de parkings cercanos o el de detalle
         const response = await fetch(`${import.meta.env.VITE_API_URL || '/api'}/parking-lots/${id}`);
         if (!response.ok) throw new Error('Error al cargar el estacionamiento');
         const data = await response.json();
-        
+
         setParking(data);
-        
-        // Cargar tarifas
+
         if (data.rates) {
           setRates(data.rates);
         }
-        
-        // Cargar disponibilidad
+
         const availabilityResponse = await fetch(`${import.meta.env.VITE_API_URL || '/api'}/parking-lots/${id}/availability`);
         if (availabilityResponse.ok) {
           const availabilityData = await availabilityResponse.json();
@@ -87,83 +92,85 @@ function ParkingDetailsPage() {
     fetchParkingDetails();
   }, [id]);
 
-  // Obtener tarifa para el tipo de vehículo seleccionado
-  const getRateForVehicle = (type: string) => {
-    const rate = rates.find(r => r.vehicleType === type);
-    return rate?.pricePerHour || rate?.price || 0;
-  };
+  // Cargar los vehículos del cliente autenticado
+  useEffect(() => {
+    if (isClient && user?.id) loadVehicles(user.id);
+  }, [isClient, user?.id, loadVehicles]);
 
-  const pricePerHour = getRateForVehicle(vehicleType);
+  const myVehicles = isClient && vehiclesOwner === user?.id ? vehicles : [];
+  const selectedVehicle = myVehicles.find((v) => v.id === vehicleId) ?? null;
 
-  // Validaciones (los horarios ya vienen validados por el backend)
-  const validateForm = (requireSchedule = true) => {
-    const errors: { [key: string]: string } = {};
+  // Con un único vehículo registrado queda elegido automáticamente
+  useEffect(() => {
+    if (!vehicleId && myVehicles.length === 1) setVehicleId(myVehicles[0].id);
+    if (vehicleId && myVehicles.length > 0 && !myVehicles.some((v) => v.id === vehicleId)) setVehicleId('');
+  }, [myVehicles, vehicleId]);
 
-    if (!vehiclePlate.trim()) {
-      errors.vehiclePlate = 'La patente es obligatoria';
-    } else if (vehiclePlate.length < 4) {
-      errors.vehiclePlate = 'La patente debe tener al menos 4 caracteres';
-    }
+  const rateFor = (type?: string) => rates.find((r) => r.vehicleType === type);
+  const selectedRate = rateFor(selectedVehicle?.vehicleType);
 
-    if (requireSchedule && !selection) {
-      errors.schedule = 'Elegí el horario de ingreso y el de egreso';
-    }
-
-    if (pricePerHour === 0 && rates.length > 0) {
-      errors.vehicleType = 'No hay tarifa disponible para este tipo de vehículo';
-    }
-
-    setValidationErrors(errors);
-    return Object.keys(errors).length === 0;
-  };
-
-  const clearFieldError = (field: string) =>
-    setValidationErrors((prev) => {
-      const next = { ...prev };
-      delete next[field];
-      return next;
-    });
-
-  // Botón "Reservar": muestra los horarios habilitados
-  const handleOpenSchedule = () => {
+  const requireClient = () => {
     if (!user) {
       showError('Debés iniciar sesión para reservar');
       navigate('/');
+      return false;
+    }
+    if (!isClient) {
+      showError('Las reservas se hacen desde una cuenta de cliente');
+      return false;
+    }
+    return true;
+  };
+
+  // Botón "Reservar": muestra las fechas habilitadas para el vehículo elegido
+  const handleOpenSchedule = () => {
+    if (!requireClient()) return;
+    if (!selectedVehicle) {
+      showError('Elegí uno de tus vehículos registrados');
       return;
     }
-    if (!validateForm(false)) return;
     setShowSchedule(true);
   };
 
-  // Crear reserva
+  // Crear reserva y cobrar la seña con la billetera
   const handleReserve = async () => {
-    if (!user) {
-      showError('Debés iniciar sesión para reservar');
-      navigate('/');
-      return;
-    }
-
-    if (!validateForm() || !selection) {
-      showError('Por favor, completá los datos y elegí los horarios');
+    if (!requireClient()) return;
+    if (!selectedVehicle || !selection) {
+      showError('Elegí el vehículo y las fechas de la reserva');
       return;
     }
 
     try {
-      const reservationData = {
+      const created = await createReservation({
         parkingLotId: id!,
-        vehicleType: vehicleType as UserVehicleType,
-        vehiclePlate: vehiclePlate.toUpperCase().trim(),
-        startTime: selection.startTime,
-        endTime: selection.endTime,
-      };
-
-      const created = await createReservation(reservationData);
-      setCreatedReservation(created);
-      showSuccess('¡Reserva creada! Esperá la confirmación del estacionamiento.');
+        clientVehicleId: selectedVehicle.id,
+        startDate: selection.startDate,
+        endDate: selection.endDate,
+        ...(selection.arrivalHour ? { arrivalHour: selection.arrivalHour } : {}),
+        ...(selection.departureHour ? { departureHour: selection.departureHour } : {}),
+      });
+      setResult(created);
+      if (created.deposit.status === 'paid') showSuccess('¡Reserva registrada! Esperá la confirmación del estacionamiento.');
+      else showError(created.deposit.message);
     } catch (err: any) {
       console.error('Error creating reservation:', err);
       const errorMsg = typeof err === 'string' ? err : err?.message || 'Error al crear la reserva';
       showError(errorMsg);
+    }
+  };
+
+  // Reintentar el pago de la seña (después de cargar saldo)
+  const handlePayDeposit = async () => {
+    if (!result) return;
+    setIsPayingDeposit(true);
+    try {
+      const paid = await payDeposit(result.reservation.id);
+      setResult(paid);
+      showSuccess('Seña abonada. La reserva espera la confirmación del estacionamiento.');
+    } catch (err: any) {
+      showError(typeof err === 'string' ? err : err?.message || 'No se pudo cobrar la seña');
+    } finally {
+      setIsPayingDeposit(false);
     }
   };
 
@@ -176,27 +183,30 @@ function ParkingDetailsPage() {
     const vehicleTypeLabels: Record<string, string> = {
       car: 'Auto',
       motorcycle: 'Moto',
-      //van: 'Van',
+      van: 'Van',
       truck: 'Camioneta',
     };
     
     return (
       <div className="space-y-2">
-        <p className="font-medium text-gray-700">Tarifas por hora:</p>
+        <p className="font-medium text-gray-700">Por hora (ingreso sin reserva) y por jornada (reservas):</p>
         <div className="flex flex-wrap gap-2">
           {rates.map((rate) => (
             <div
-              key={rate.id}
+              key={rate.id ?? rate.vehicleType}
               className={`flex items-center gap-2 px-3 py-1.5 rounded-full text-sm ${
-                vehicleType === rate.vehicleType 
-                  ? 'bg-blue-600 text-white' 
+                selectedVehicle?.vehicleType === rate.vehicleType
+                  ? 'bg-blue-600 text-white'
                   : 'bg-gray-100 text-gray-700'
               }`}
             >
               <span className="text-xs">
                 {vehicleTypeLabels[rate.vehicleType] || rate.vehicleType}
               </span>
-              <span className="font-semibold">${rate.pricePerHour || rate.price}</span>
+              <span className="font-semibold">${rate.pricePerHour || rate.price} / h</span>
+              {Number(rate.pricePerDay) > 0 && (
+                <span className="font-semibold">· ${money(Number(rate.pricePerDay))} / jornada</span>
+              )}
             </div>
           ))}
         </div>
@@ -309,147 +319,202 @@ function ParkingDetailsPage() {
               {getRateDisplay()}
             </div>
 
-            {/* CONFIRMACIÓN: dónde está la reserva y cuándo empieza/termina la tarifa */}
-            {createdReservation && selection ? (
-              <div className='rounded-2xl border border-green-300 bg-green-50 p-6'>
-                <h2 className='flex items-center gap-2 text-2xl font-bold text-green-800'>
-                  <CheckCircle2 size={24} /> ¡Reserva registrada!
+            {/* RESULTADO: reserva registrada y estado de la seña */}
+            {result ? (
+              <div
+                className={`rounded-2xl border p-6 ${
+                  result.deposit.status === 'paid' ? 'border-green-300 bg-green-50' : 'border-amber-300 bg-amber-50'
+                }`}
+              >
+                <h2
+                  className={`flex items-center gap-2 text-2xl font-bold ${
+                    result.deposit.status === 'paid' ? 'text-green-800' : 'text-amber-800'
+                  }`}
+                >
+                  {result.deposit.status === 'paid' ? <CheckCircle2 size={24} /> : <AlertCircle size={24} />}
+                  {result.deposit.status === 'paid' ? '¡Reserva registrada!' : 'Reserva pendiente de pago'}
                 </h2>
                 <div className='mt-4 grid gap-3 sm:grid-cols-2 text-gray-700'>
                   <p>
                     <span className='block text-sm text-gray-500'>Estacionamiento</span>
-                    <strong>{createdReservation.parkingLotName || parking.name}</strong>
-                    <span className='block text-sm'>{createdReservation.parkingLotAddress || parking.address}</span>
+                    <strong>{result.reservation.parkingLotName || parking.name}</strong>
+                    <span className='block text-sm'>{result.reservation.parkingLotAddress || parking.address}</span>
+                  </p>
+                  <p>
+                    <span className='block text-sm text-gray-500'>Vehículo</span>
+                    <strong>{result.reservation.vehicleName || 'Vehículo'}</strong>{' '}
+                    <span className='font-mono'>{result.reservation.vehiclePlate}</span>
+                  </p>
+                  <p>
+                    <span className='block text-sm text-gray-500'>Fechas</span>
+                    <strong>
+                      {result.reservation.startDate && formatShortDate(result.reservation.startDate)}
+                      {result.reservation.endDate && result.reservation.endDate !== result.reservation.startDate &&
+                        ` → ${formatShortDate(result.reservation.endDate)}`}
+                    </strong>
+                    <span className='block text-sm'>
+                      {result.reservation.days} {result.reservation.days === 1 ? 'jornada' : 'jornadas'} ·{' '}
+                      {result.reservation.openTime} a {result.reservation.closeTime}
+                    </span>
+                  </p>
+                  <p>
+                    <span className='block text-sm text-gray-500'>Total de la reserva</span>
+                    <strong>${money(Number(result.reservation.totalAmount ?? 0))}</strong>
+                    <span className='block text-sm'>
+                      ${money(Number(result.reservation.dailyRate ?? 0))} por jornada
+                    </span>
+                  </p>
+                  <p>
+                    <span className='block text-sm text-gray-500'>Seña</span>
+                    <strong>${money(Number(result.reservation.depositAmount ?? 0))}</strong>{' '}
+                    <span className='text-sm'>
+                      {result.reservation.depositStatus === 'paid' ? '(abonada con tu billetera)' : '(sin pagar)'}
+                    </span>
                   </p>
                   <p>
                     <span className='block text-sm text-gray-500'>Espacio asignado</span>
-                    <strong className='text-xl'>{createdReservation.spaceNumber}</strong>
-                  </p>
-                  <p>
-                    <span className='block text-sm text-gray-500'>Tu tarifa empieza a contar</span>
-                    <strong className='capitalize'>{selection.startLabel}</strong>
-                  </p>
-                  <p>
-                    <span className='block text-sm text-gray-500'>Termina (aprox.)</span>
-                    <strong className='capitalize'>{selection.endLabel}</strong>
-                  </p>
-                  <p>
-                    <span className='block text-sm text-gray-500'>Total estimado</span>
-                    <strong>${Number(createdReservation.totalAmount ?? selection.exit.totalAmount).toLocaleString('es-AR', { maximumFractionDigits: 2 })}</strong>
-                    {createdReservation.isScheduled && !!createdReservation.discountPercent && (
-                      <span className='ml-2 inline-flex items-center gap-1 rounded-full bg-green-600 px-2 py-0.5 text-xs text-white'>
-                        <Tag size={12} /> Programada -{createdReservation.discountPercent}%
-                      </span>
-                    )}
-                  </p>
-                  <p>
-                    <span className='block text-sm text-gray-500'>Patente</span>
-                    <strong className='font-mono'>{createdReservation.vehiclePlate}</strong>
+                    <strong className='text-xl'>{result.reservation.spaceNumber}</strong>
                   </p>
                 </div>
-                <p className='mt-4 text-sm text-gray-600'>
-                  No hace falta que ingreses ahora: el lugar queda reservado para ese horario. Te avisaremos cuando el
-                  estacionamiento confirme la reserva.
-                </p>
-                <button
-                  onClick={() => navigate('/client/my-reservations')}
-                  className='mt-4 rounded-xl bg-blue-600 px-5 py-3 font-semibold text-white hover:bg-blue-700'
-                >
-                  Ver mis reservas
-                </button>
+
+                <p className='mt-4 text-sm text-gray-600'>{result.deposit.message}</p>
+                {result.deposit.status === 'paid' && (
+                  <p className='mt-1 text-sm text-gray-600'>
+                    No hace falta que ingreses ahora: el lugar queda reservado para esas jornadas. El resto del importe
+                    se abona al retirar el vehículo.
+                  </p>
+                )}
+
+                <div className='mt-4 flex flex-wrap gap-3'>
+                  {result.deposit.status !== 'paid' && result.reservation.status === 'pending_payment' && (
+                    <>
+                      <button
+                        onClick={() => navigate('/client/wallet')}
+                        className='inline-flex items-center gap-2 rounded-xl border border-blue-200 bg-white px-5 py-3 font-semibold text-blue-700 hover:bg-blue-50'
+                      >
+                        <Wallet size={18} /> Cargar saldo
+                      </button>
+                      <button
+                        onClick={handlePayDeposit}
+                        disabled={isPayingDeposit}
+                        className='rounded-xl bg-blue-600 px-5 py-3 font-semibold text-white hover:bg-blue-700 disabled:opacity-50'
+                      >
+                        {isPayingDeposit ? 'Cobrando…' : 'Pagar seña'}
+                      </button>
+                    </>
+                  )}
+                  <button
+                    onClick={() => navigate('/client/my-reservations')}
+                    className='rounded-xl bg-blue-600 px-5 py-3 font-semibold text-white hover:bg-blue-700'
+                  >
+                    Ver mis reservas
+                  </button>
+                </div>
               </div>
             ) : (
               <>
                 <h2 className='text-2xl font-bold flex items-center gap-2'>
                   <Calendar size={22} />
-                  Reservar espacio
+                  Reservar por jornada
                 </h2>
 
                 {availability.available === 0 && (
                   <div className='bg-amber-50 border border-amber-200 text-amber-800 p-3 rounded-xl flex items-center gap-3 text-sm'>
                     <AlertCircle size={18} />
-                    <span>Ahora está completo, pero podés reservar para un horario futuro.</span>
+                    <span>Ahora está completo, pero podés reservar para otra fecha.</span>
                   </div>
                 )}
 
-                <div className='grid md:grid-cols-2 gap-4'>
-                  {/* TIPO DE VEHÍCULO */}
-                  <div>
-                    <label className='flex items-center gap-2 mb-2 font-medium'>
-                      <Car size={18} />
-                      Tipo de vehículo
-                    </label>
-                    <select
-                      className={`w-full border rounded-xl p-3 focus:outline-none focus:ring-2 focus:ring-blue-500 ${
-                        validationErrors.vehicleType ? 'border-red-500' : 'border-gray-300'
-                      }`}
-                      value={vehicleType}
-                      onChange={(e) => {
-                        setVehicleType(e.target.value);
-                        setSelection(null);
-                        clearFieldError('vehicleType');
-                      }}
-                    >
-                      <option value='car'>Auto</option>
-                      <option value='motorcycle'>Moto</option>
-                      {/* <option value='van'>Van</option> */}
-                      <option value='truck'>Camioneta</option>
-                    </select>
-                    {validationErrors.vehicleType && (
-                      <p className='text-red-500 text-xs mt-1'>{validationErrors.vehicleType}</p>
-                    )}
-                  </div>
-
-                  {/* PATENTE */}
-                  <div>
-                    <label className='block mb-2 font-medium'>
-                      Patente
-                    </label>
-                    <input
-                      type='text'
-                      placeholder='ABC123'
-                      value={vehiclePlate}
-                      onChange={(e) => {
-                        setVehiclePlate(e.target.value.toUpperCase());
-                        clearFieldError('vehiclePlate');
-                      }}
-                      className={`w-full border rounded-xl p-3 focus:outline-none focus:ring-2 focus:ring-blue-500 uppercase ${
-                        validationErrors.vehiclePlate ? 'border-red-500' : 'border-gray-300'
-                      }`}
-                    />
-                    {validationErrors.vehiclePlate && (
-                      <p className='text-red-500 text-xs mt-1'>{validationErrors.vehiclePlate}</p>
-                    )}
-                  </div>
+                {/* VEHÍCULO: solo los registrados en el perfil (tipo y patente no se editan acá) */}
+                <div>
+                  <label className='flex items-center gap-2 mb-2 font-medium'>
+                    <Car size={18} />
+                    Vehículo
+                  </label>
+                  {!user || !isClient ? (
+                    <p className='rounded-xl bg-gray-50 p-3 text-sm text-gray-600'>
+                      {user ? 'Las reservas se hacen desde una cuenta de cliente.' : 'Iniciá sesión como cliente para reservar con uno de tus vehículos.'}
+                    </p>
+                  ) : vehiclesStatus === 'loading' || vehiclesStatus === 'idle' ? (
+                    <p className='text-sm text-gray-500'>Cargando tus vehículos...</p>
+                  ) : vehiclesStatus === 'error' ? (
+                    <p className='rounded-xl bg-red-50 p-3 text-sm text-red-700'>
+                      No se pudieron cargar tus vehículos.{' '}
+                      <button type='button' className='font-semibold underline' onClick={() => user?.id && loadVehicles(user.id)}>
+                        Reintentar
+                      </button>
+                    </p>
+                  ) : myVehicles.length === 0 ? (
+                    <div className='rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800'>
+                      <p>Para reservar necesitás registrar al menos un vehículo.</p>
+                      <button
+                        type='button'
+                        onClick={() => navigate('/client/profile?tab=vehicles')}
+                        className='mt-2 font-semibold text-blue-700 hover:underline'
+                      >
+                        Ir a Mi vehículo
+                      </button>
+                    </div>
+                  ) : (
+                    <div className='grid gap-2 sm:grid-cols-2 lg:grid-cols-3'>
+                      {myVehicles.map((v) => {
+                        const active = v.id === vehicleId;
+                        const hasDaily = Number(rateFor(v.vehicleType)?.pricePerDay) > 0;
+                        return (
+                          <button
+                            key={v.id}
+                            type='button'
+                            aria-pressed={active}
+                            onClick={() => {
+                              setVehicleId(v.id);
+                              setSelection(null);
+                            }}
+                            className={`rounded-xl border p-3 text-left transition ${
+                              active ? 'border-blue-600 bg-blue-50 ring-2 ring-blue-200' : 'border-gray-200 hover:border-blue-300'
+                            }`}
+                          >
+                            <span className='block font-semibold text-gray-900'>{v.name || 'Vehículo'}</span>
+                            <span className='block font-mono text-sm text-gray-700'>{v.plate}</span>
+                            {!hasDaily && (
+                              <span className='mt-1 block text-xs text-amber-700'>Sin precio por jornada en este estacionamiento</span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                  {selectedVehicle && selectedRate && Number(selectedRate.pricePerDay) > 0 && (
+                    <p className='mt-2 text-sm text-gray-600'>
+                      Jornada completa: <strong>${money(Number(selectedRate.pricePerDay))}</strong>
+                    </p>
+                  )}
                 </div>
 
                 {!showSchedule ? (
                   <button
                     onClick={handleOpenSchedule}
-                    className='py-4 rounded-xl font-semibold transition-all text-white flex items-center justify-center gap-2 bg-blue-600 hover:bg-blue-700'
+                    disabled={isClient && !selectedVehicle}
+                    className='py-4 rounded-xl font-semibold transition-all text-white flex items-center justify-center gap-2 bg-blue-600 hover:bg-blue-700 disabled:bg-gray-400 disabled:cursor-not-allowed'
                   >
                     <Calendar size={18} />
-                    Reservar
+                    Elegir fechas
                   </button>
                 ) : (
                   <>
-                    {id && (
+                    {id && selectedVehicle && (
                       <ScheduledReservationPicker
-                        key={vehicleType}
+                        key={selectedVehicle.id}
                         parkingLotId={id}
-                        vehicleType={vehicleType}
+                        vehicleType={selectedVehicle.vehicleType}
                         onChange={setSelection}
                       />
-                    )}
-                    {validationErrors.schedule && !selection && (
-                      <p className='text-red-500 text-sm'>{validationErrors.schedule}</p>
                     )}
 
                     <button
                       onClick={handleReserve}
-                      disabled={isCreatingReservation || !selection}
+                      disabled={isCreatingReservation || !selection || !selectedVehicle}
                       className={`py-4 rounded-xl font-semibold transition-all text-white flex items-center justify-center gap-2
-                        ${selection && !isCreatingReservation
+                        ${selection && selectedVehicle && !isCreatingReservation
                           ? 'bg-blue-600 hover:bg-blue-700'
                           : 'bg-gray-400 cursor-not-allowed'
                         }`}
@@ -461,8 +526,8 @@ function ParkingDetailsPage() {
                         </>
                       ) : (
                         <>
-                          <Calendar size={18} />
-                          Confirmar reserva
+                          <Wallet size={18} />
+                          {selection ? `Reservar y pagar seña ($${money(selection.depositAmount)})` : 'Reservar y pagar seña'}
                         </>
                       )}
                     </button>
@@ -472,8 +537,12 @@ function ParkingDetailsPage() {
                 {/* Información adicional */}
                 <div className='bg-gray-50 rounded-xl p-4 text-sm text-gray-500'>
                   <p className="flex items-center gap-2">
+                    <Wallet size={14} />
+                    Al reservar se cobra una seña fija con tu billetera.
+                  </p>
+                  <p className="flex items-center gap-2 mt-1">
                     <Clock3 size={14} />
-                    Las reservas requieren confirmación del estacionamiento.
+                    La reserva requiere la confirmación del estacionamiento; si la rechaza, te devolvemos la seña.
                   </p>
                   <p className="flex items-center gap-2 mt-1">
                     <CircleDot size={14} />

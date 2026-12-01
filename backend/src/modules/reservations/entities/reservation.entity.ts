@@ -12,8 +12,10 @@ import { ClientProfile } from '../../client-profiles/entities/client-profile.ent
 import { Space } from '../../spaces/entities/space.entity';
 import { Rate } from '../../rates/entities/rate.entity';
 import { VehicleType } from '../../common/enums/vehicle-type.enum';
+import { ClientVehicle } from '../../client-vehicles/entities/client-vehicle.entity';
 
 export enum ReservationStatus {
+  /** Reserva por jornadas creada sin saldo para la seña: espera el pago (DEPOSIT_PAYMENT_MINUTES) */
   PENDING_PAYMENT = 'pending_payment',
   PENDING_CONFIRMATION = 'pending_confirmation',  // ← esperando confirmación del parking
   CONFIRMED = 'confirmed',
@@ -85,15 +87,55 @@ export class Reservation {
   @Column({ name: 'block_space_at', type: 'timestamp', nullable: true })
   blockSpaceAt?: Date;
 
-  /** Reserva programada: hecha con >= 24 h de anticipación (tarifa diferencial) */
+  /** Histórico: reservas por hora hechas con >= 24 h de anticipación (ya no se usa) */
   @Column({ name: 'is_scheduled', type: 'boolean', default: false })
   isScheduled!: boolean;
 
-  /** Importe sin descuento (horas × tarifa) */
+  /** Histórico: importe sin descuento de las reservas por hora */
   @Column({ name: 'base_amount', type: 'decimal', precision: 10, scale: 2, nullable: true })
   baseAmount?: number;
 
-  /** Descuento aplicado por reserva programada (0 si no corresponde) */
+  /** Histórico: descuento de las reservas por hora programadas */
   @Column({ name: 'discount_percent', type: 'decimal', precision: 5, scale: 2, nullable: true })
   discountPercent?: number;
+
+  // ------------------------------------------------ reservas por jornada (rango de días)
+
+  /** Vehículo del perfil del cliente. vehicle_type y vehicle_plate guardan una copia */
+  @Column({ name: 'client_vehicle_id', type: 'uuid', nullable: true })
+  clientVehicleId?: string | null;
+
+  @ManyToOne(() => ClientVehicle, { nullable: true, onDelete: 'SET NULL' })
+  @JoinColumn({ name: 'client_vehicle_id' })
+  clientVehicle?: ClientVehicle | null;
+
+  /** 'daily' = reserva por jornadas. Null = reserva por horas (histórica) */
+  @Column({ name: 'billing_mode', type: 'varchar', length: 10, nullable: true })
+  billingMode?: string | null;
+
+  /** Cantidad de jornadas reservadas */
+  @Column({ name: 'days', type: 'int', nullable: true })
+  days?: number | null;
+
+  /** Precio por jornada aplicado (copia de rates.price_per_day al reservar) */
+  @Column({ name: 'daily_rate', type: 'decimal', precision: 10, scale: 2, nullable: true })
+  dailyRate?: number | null;
+
+  /** Seña fija abonada con la billetera (copia de settings.reservationDepositAmount) */
+  @Column({ name: 'deposit_amount', type: 'decimal', precision: 10, scale: 2, nullable: true })
+  depositAmount?: number | null;
+
+  /** Horario aproximado de llegada ('HH:00'), opcional e informativo */
+  @Column({ name: 'arrival_hour', type: 'varchar', length: 5, nullable: true })
+  arrivalHour?: string | null;
+
+  /** Horario aproximado de salida ('HH:00'), opcional e informativo */
+  @Column({ name: 'departure_hour', type: 'varchar', length: 5, nullable: true })
+  departureHour?: string | null;
+
+  /** Venció la última jornada sin ingreso: se adeuda el total de los días menos la seña */
+  @Column({ name: 'no_show', type: 'boolean', default: false })
+  noShow!: boolean;
 }
+
+export const DAILY_BILLING = 'daily';

@@ -8,6 +8,8 @@ export interface ParkingLotSettings {
   cancellationMinutesBefore: number;
   reservationHoldMinutes: number;
   maxReservationHours?: number;
+  /** Seña fija (ARS) que el cliente abona con la billetera al reservar. Sin seña no se aceptan reservas */
+  reservationDepositAmount?: number;
 }
 
 export interface CreateParkingLotDto {
@@ -85,6 +87,8 @@ export interface Rate {
   parkingLotId: string;
   vehicleType: UserVehicleType;
   pricePerHour: number;
+  /** Precio por jornada completa para reservas anticipadas (null = sin reservas por jornada) */
+  pricePerDay?: number | null;
   rateType: 'hourly' | 'daily' | 'weekly';
   startTime?: string;
   endTime?: string;
@@ -97,6 +101,7 @@ export interface CreateRateDto {
   parkingLotId: string;
   vehicleType: UserVehicleType;
   pricePerHour: number;
+  pricePerDay?: number | null;
   rateType?: 'hourly' | 'daily' | 'weekly';
   startTime?: string;
   endTime?: string;
@@ -129,43 +134,52 @@ export interface Reservation {
   status: ReservationStatusType;
   totalAmount?: number;
   createdAt: string;
-  clientName?: string;  // ← Agregar (opcional, para mostrar en UI)
-  expiresAt?: string;   // ← Agregar (para saber si expira pronto)
-  avatarUrl?:string;
-  /** Reserva programada (>= 24 h de anticipación, tarifa diferencial) */
-  isScheduled?: boolean;
-  baseAmount?: number;
-  discountPercent?: number;
+  clientName?: string;
+  expiresAt?: string;
+  avatarUrl?: string;
   parkingLotAddress?: string;
   /** 'YYYY-MM-DD HH:mm' en hora local del estacionamiento */
   startLocal?: string;
   endLocal?: string;
+  /** 'daily' = reserva por jornadas; 'hourly' = reserva por horas (histórica) */
+  billingMode?: 'daily' | 'hourly';
+  clientVehicleId?: string | null;
+  /** Nombre del vehículo en el perfil (puede no tener) */
+  vehicleName?: string | null;
+  // ---- reservas por jornadas
+  startDate?: string;
+  endDate?: string;
+  days?: number;
+  dailyRate?: number;
+  depositAmount?: number;
+  /** unpaid = falta pagar la seña; paid = abonada; refunded = devuelta a la billetera */
+  depositStatus?: 'unpaid' | 'paid' | 'refunded';
+  depositPaidAmount?: number;
+  /** Saldo adeudado por una reserva vencida sin ingreso (total − seña) */
+  balanceDue?: number;
+  arrivalHour?: string | null;
+  departureHour?: string | null;
+  noShow?: boolean;
+  openTime?: string;
+  closeTime?: string;
 }
 
 // ============================================
-// RESERVAS PROGRAMADAS: HORARIOS HABILITADOS
+// RESERVAS POR JORNADA: FECHAS HABILITADAS
 // ============================================
 
-export interface EntrySlot {
-  startTime: string; // ISO
-  label: string; // 'HH:00'
-  scheduled: boolean;
+export interface ReservationEntryDay {
+  date: string; // 'YYYY-MM-DD' (hora local del estacionamiento)
   freeSpaces: number;
 }
 
-export interface ExitSlot {
-  endTime: string; // ISO
-  label: string;
-  hours: number;
-  baseAmount: number;
-  discountPercent: number;
-  totalAmount: number;
-  scheduled: boolean;
-}
-
-export interface DaySlots<T> {
+export interface ReservationExitDay {
   date: string; // 'YYYY-MM-DD'
-  slots: T[];
+  days: number;
+  freeSpaces: number;
+  dailyRate: number;
+  totalAmount: number;
+  depositAmount: number;
 }
 
 export interface ReservationAvailability {
@@ -176,30 +190,48 @@ export interface ReservationAvailability {
   closeTime: string;
   timeZone: string;
   vehicleType: UserVehicleType;
-  pricePerHour: number | null;
-  minLeadMinutes: number;
-  scheduledThresholdHours: number;
-  scheduledDiscountPercent: number;
-  maxReservationHours: number;
+  pricePerDay: number | null;
+  depositAmount: number | null;
+  /** false si falta el precio por jornada o la seña */
+  reservable: boolean;
+  unavailableReason: string | null;
   maxAdvanceDays: number;
-  days: DaySlots<EntrySlot>[];
+  firstDate: string;
+  lastDate: string;
+  days: ReservationEntryDay[];
 }
 
 export interface ReservationExitOptions {
-  startTime: string;
-  startLocal: string;
-  scheduled: boolean;
-  pricePerHour: number | null;
-  scheduledDiscountPercent: number;
-  days: DaySlots<ExitSlot>[];
+  startDate: string;
+  openTime: string;
+  closeTime: string;
+  pricePerDay: number;
+  depositAmount: number;
+  days: ReservationExitDay[];
 }
 
+/** El tipo de vehículo y la patente salen del vehículo registrado (clientVehicleId) */
 export interface CreateReservationDto {
   parkingLotId: string;
-  vehicleType: UserVehicleType;
-  vehiclePlate: string;
-  startTime: string;
-  endTime: string;
+  clientVehicleId: string;
+  startDate: string;
+  endDate: string;
+  arrivalHour?: string;
+  departureHour?: string;
+}
+
+export interface DepositResult {
+  /** paid = seña cobrada; pending = sin saldo (la reserva espera el pago); failed = error */
+  status: 'paid' | 'pending' | 'failed';
+  code?: string;
+  amountCents?: number;
+  balanceCents?: number;
+  message: string;
+}
+
+export interface CreateReservationResult {
+  reservation: Reservation;
+  deposit: DepositResult;
 }
 
 export interface UpdateReservationDto {

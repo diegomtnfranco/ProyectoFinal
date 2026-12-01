@@ -96,14 +96,18 @@ function PayablesList({ onPaid }: Props) {
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div className="min-w-0">
                   <p className="flex items-center gap-2 font-semibold text-gray-900">
-                    {item.obligationType === 'RESERVATION' ? <CalendarCheck size={16} className="text-violet-500" /> : <Car size={16} className="text-blue-500" />}
-                    {item.obligationType === 'RESERVATION' ? 'Reserva confirmada' : 'Estadía finalizada'}
+                    {item.obligationType === 'OCCUPANCY' ? <Car size={16} className="text-blue-500" /> : <CalendarCheck size={16} className="text-violet-500" />}
+                    {item.obligationType === 'RESERVATION'
+                      ? 'Reserva confirmada'
+                      : item.obligationType === 'RES_BALANCE'
+                        ? 'Reserva vencida sin ingreso'
+                        : 'Estadía finalizada'}
                   </p>
                   <p className="text-sm text-gray-600">{item.parkingLotName}{item.vehiclePlate && <> · {item.vehiclePlate}</>}</p>
                   <p className="text-xs text-gray-400">{formatDateTime(item.date)}</p>
                   {item.coveredAmountCents > 0 && (
                     <p className="mt-1 text-xs text-violet-600">
-                      Facturado {formatCents(item.billedAmountCents)} − reserva pagada {formatCents(item.coveredAmountCents)}
+                      Facturado {formatCents(item.billedAmountCents)} − {item.obligationType === 'RES_BALANCE' ? 'seña abonada' : 'reserva pagada'} {formatCents(item.coveredAmountCents)}
                     </p>
                   )}
                 </div>

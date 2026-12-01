@@ -1,20 +1,24 @@
 import {
   Injectable,
+  Logger,
   NotFoundException,
   ConflictException,
   BadRequestException,
   ForbiddenException,
+  UnprocessableEntityException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, DataSource, Between, LessThan, MoreThan, Not, In, EntityManager } from 'typeorm';
+import { Repository, DataSource, Between, LessThan, MoreThan, Not, In, IsNull, EntityManager } from 'typeorm';
 import { Cron, CronExpression } from '@nestjs/schedule';
-import { Reservation, ReservationStatus } from './entities/reservation.entity';
+import { DAILY_BILLING, Reservation, ReservationStatus } from './entities/reservation.entity';
 import { CreateReservationDto } from './dto/create-reservation.dto';
 import { UpdateReservationDto } from './dto/update-reservation.dto';
 import { FilterReservationsDto } from './dto/filter-reservations.dto';
-import { ReservationResponseDto } from './dto/reservation-response.dto';
+import { CreateReservationResultDto, ReservationResponseDto } from './dto/reservation-response.dto';
 import { Space, SpaceStatus } from '../spaces/entities/space.entity';
 import { ClientProfile } from '../client-profiles/entities/client-profile.entity';
+import { ClientVehicle } from '../client-vehicles/entities/client-vehicle.entity';
+import { normalizePlate, sqlNormalizedPlate } from '../client-vehicles/plate.util';
 import { RatesService } from '../rates/rates.service';
 import { UserRole } from '../users/entities/user.entity';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -22,31 +26,41 @@ import { WebsocketGateway } from '../websocket/websocket.gateway';
 import { ParkingLot } from '../parking-lots/entities/parking-lot.entity';
 import { VehicleType } from '../common/enums/vehicle-type.enum';
 import { BUSINESS_TIME_ZONE } from '../parking-profiles/parking-profiles.constants';
+import { PaymentsService } from '../payments/payments.service';
+import { ObligationType, PaymentErrorCode, PaymentStatus } from '../payments/payments.constants';
+import { centsToPesosNumber as centsToDecimal } from '../payments/money.util';
 import {
   DEFAULT_MAX_ADVANCE_DAYS,
-  DEFAULT_MAX_RESERVATION_HOURS,
-  DEFAULT_SCHEDULED_DISCOUNT_PERCENT,
+  DEPOSIT_PAYMENT_MINUTES,
+  DailySettings,
   HOUR_MS,
-  MIN_LEAD_MINUTES,
-  SCHEDULED_THRESHOLD_HOURS,
-  ScheduleSettings,
   SpaceBusy,
-  entrySlots,
-  exitSlots,
+  approxInstant,
+  bookableRange,
+  dailyEntryDays,
+  dailyExitDays,
   freeSpaces,
-  isScheduled,
   localDateKey,
   localHourLabel,
-  quote,
-  validateEntry,
-  validateExit,
+  parseDateKey,
+  quoteDaily,
+  reservationInterval,
+  validateApproxHour,
+  validateDailyRange,
 } from './reservation-schedule';
 
 const toLocalLabel = (ms: number) =>
   `${localDateKey(ms, BUSINESS_TIME_ZONE)} ${localHourLabel(ms, BUSINESS_TIME_ZONE)}`;
 
+/** Fecha local (AAAA-MM-DD) en la que empieza la jornada que contiene `ms` */
+const localDay = (ms: number) => localDateKey(ms, BUSINESS_TIME_ZONE);
+
+export const VEHICLE_RESERVATION_OVERLAP = 'VEHICLE_RESERVATION_OVERLAP';
+
 @Injectable()
 export class ReservationsService {
+  private readonly logger = new Logger(ReservationsService.name);
+
   constructor(
     @InjectRepository(Reservation)
     private reservationRepository: Repository<Reservation>,
@@ -60,33 +74,33 @@ export class ReservationsService {
     private notificationsService: NotificationsService,
     private dataSource: DataSource,
     private websocketGateway: WebsocketGateway,
+    private paymentsService: PaymentsService,
   ) { }
 
   // ============================
-  // DISPONIBILIDAD (reservas programadas)
+  // DISPONIBILIDAD (reservas por jornada)
   // ============================
 
-  /** Estados que retienen un espacio en un horario */
-  private static readonly HOLDING_STATUSES = [
+  /** Estados que retienen un espacio en un período */
+  static readonly HOLDING_STATUSES = [
     ReservationStatus.PENDING_PAYMENT,
     ReservationStatus.PENDING_CONFIRMATION,
     ReservationStatus.CONFIRMED,
   ];
 
-  private scheduleSettings(parkingLot: ParkingLot): ScheduleSettings {
-    const st = parkingLot.settings ?? ({} as ParkingLot['settings']);
+  private dailySettings(parkingLot: ParkingLot): DailySettings {
     return {
       openTime: parkingLot.openTime,
       closeTime: parkingLot.closeTime,
       timeZone: BUSINESS_TIME_ZONE,
-      maxAdvanceDays: st.maxAdvanceDays || DEFAULT_MAX_ADVANCE_DAYS,
-      maxReservationHours: st.maxReservationHours || DEFAULT_MAX_RESERVATION_HOURS,
+      maxAdvanceDays: parkingLot.settings?.maxAdvanceDays || DEFAULT_MAX_ADVANCE_DAYS,
     };
   }
 
-  private discountPercentFor(parkingLot: ParkingLot): number {
-    const v = parkingLot.settings?.scheduledReservationDiscountPercent;
-    return typeof v === 'number' && v >= 0 ? Math.min(100, v) : DEFAULT_SCHEDULED_DISCOUNT_PERCENT;
+  /** Seña fija configurada por el dueño (null = no configurada: no se aceptan reservas) */
+  private depositFor(parkingLot: ParkingLot): number | null {
+    const v = Number(parkingLot.settings?.reservationDepositAmount);
+    return Number.isFinite(v) && v > 0 ? Math.round(v * 100) / 100 : null;
   }
 
   private imminentMsFor(parkingLot: ParkingLot): number {
@@ -98,7 +112,7 @@ export class ReservationsService {
       where: { id: parkingLotId },
       relations: withOwner ? ['owner', 'owner.user'] : [],
     });
-    if (!parkingLot) throw new NotFoundException('Estacionamiento no encontrado');
+    if (!parkingLot || parkingLot.isActive === false) throw new NotFoundException('Estacionamiento no encontrado');
     if (!parkingLot.settings?.allowOnlineReservations)
       throw new BadRequestException('Este estacionamiento no permite reservas online');
     return parkingLot;
@@ -110,8 +124,9 @@ export class ReservationsService {
     vehicleType: VehicleType,
     from: Date,
     to: Date,
+    manager: EntityManager = this.dataSource.manager,
   ): Promise<{ spaces: Space[]; busy: SpaceBusy[] }> {
-    const candidates = await this.spaceRepository.find({
+    const candidates = await manager.find(Space, {
       where: { parkingLotId, allowsReservations: true, isActive: true },
     });
     const spaces = candidates
@@ -124,7 +139,7 @@ export class ReservationsService {
       });
     if (spaces.length === 0) return { spaces, busy: [] };
 
-    const reservations = await this.reservationRepository.find({
+    const reservations = await manager.find(Reservation, {
       where: {
         spaceId: In(spaces.map(sp => sp.id)),
         status: In(ReservationsService.HOLDING_STATUSES),
@@ -146,21 +161,33 @@ export class ReservationsService {
     return { spaces, busy };
   }
 
+  /** Datos comunes de precio y seña que ve el cliente antes de elegir fechas */
+  private async pricingFor(parkingLot: ParkingLot, vehicleType: VehicleType) {
+    const daily = await this.ratesService.findDailyPrice(parkingLot.id, vehicleType);
+    const depositAmount = this.depositFor(parkingLot);
+    let unavailableReason: string | null = null;
+    if (!daily) unavailableReason = 'Este estacionamiento no tiene precio por jornada para este tipo de vehículo';
+    else if (!depositAmount) unavailableReason = 'Este estacionamiento todavía no configuró la seña para reservas';
+    return { daily, depositAmount, unavailableReason };
+  }
+
   /**
-   * GET /reservations/availability/:parkingLotId
-   * Devuelve SOLO los horarios de ingreso habilitados a futuro (horas en punto,
-   * dentro del horario de atención, >= 1 h desde ahora y con espacio libre).
+   * GET /reservations/availability/:parkingLotId?vehicleType=car
+   * Fechas de ingreso habilitadas: futuras (hoy solo si la jornada no empezó),
+   * dentro de la anticipación máxima y con al menos un espacio libre la jornada completa.
    */
   async getAvailability(parkingLotId: string, vehicleType: VehicleType, nowMs = Date.now()) {
     const parkingLot = await this.loadReservableParkingLot(parkingLotId);
-    const settings = this.scheduleSettings(parkingLot);
-    const discountPercent = this.discountPercentFor(parkingLot);
-    const horizonEnd = new Date(nowMs + (settings.maxAdvanceDays * 24 + settings.maxReservationHours) * HOUR_MS);
+    const settings = this.dailySettings(parkingLot);
+    const { daily, depositAmount, unavailableReason } = await this.pricingFor(parkingLot, vehicleType);
+    const { first, last } = bookableRange(nowMs, settings);
+    const horizonEnd = reservationInterval(last, last, settings).end;
 
-    const { busy } = await this.loadSpaceBusy(parkingLotId, vehicleType, new Date(nowMs), horizonEnd);
-    const rate = await this.ratesService.findApplicableRate(parkingLotId, vehicleType, new Date(nowMs));
-
-    const days = busy.length > 0 ? entrySlots(nowMs, settings, busy, this.imminentMsFor(parkingLot)) : [];
+    let days: Array<{ date: string; freeSpaces: number }> = [];
+    if (!unavailableReason) {
+      const { busy } = await this.loadSpaceBusy(parkingLotId, vehicleType, new Date(nowMs), new Date(horizonEnd));
+      days = busy.length > 0 ? dailyEntryDays(nowMs, settings, busy, this.imminentMsFor(parkingLot)) : [];
+    }
 
     return {
       parkingLotId,
@@ -170,162 +197,248 @@ export class ReservationsService {
       closeTime: settings.closeTime?.slice(0, 5),
       timeZone: settings.timeZone,
       vehicleType,
-      pricePerHour: rate ? Number(rate.pricePerHour) : null,
-      minLeadMinutes: MIN_LEAD_MINUTES,
-      scheduledThresholdHours: SCHEDULED_THRESHOLD_HOURS,
-      scheduledDiscountPercent: discountPercent,
-      maxReservationHours: settings.maxReservationHours,
+      pricePerDay: daily ? daily.pricePerDay : null,
+      depositAmount,
+      reservable: !unavailableReason,
+      unavailableReason,
       maxAdvanceDays: settings.maxAdvanceDays,
+      firstDate: first,
+      lastDate: last,
       days,
     };
   }
 
   /**
-   * GET /reservations/availability/:parkingLotId/exits
-   * Egresos posibles (día + hora aproximada) para el ingreso elegido, con precio estimado.
+   * GET /reservations/availability/:parkingLotId/exits?vehicleType=car&startDate=AAAA-MM-DD
+   * Fechas de egreso posibles para el ingreso elegido, con el importe total.
    */
-  async getExitOptions(parkingLotId: string, vehicleType: VehicleType, startTimeIso: string, nowMs = Date.now()) {
+  async getExitOptions(parkingLotId: string, vehicleType: VehicleType, startDate: string, nowMs = Date.now()) {
     const parkingLot = await this.loadReservableParkingLot(parkingLotId);
-    const settings = this.scheduleSettings(parkingLot);
-    const start = new Date(startTimeIso).getTime();
-    if (Number.isNaN(start)) throw new BadRequestException('Horario de ingreso inválido');
-    const entryError = validateEntry(nowMs, start, settings);
+    const settings = this.dailySettings(parkingLot);
+    const entryError = validateDailyRange(nowMs, startDate, startDate, settings);
     if (entryError) throw new BadRequestException(entryError);
+    const { daily, depositAmount, unavailableReason } = await this.pricingFor(parkingLot, vehicleType);
+    if (unavailableReason) throw new BadRequestException(unavailableReason);
 
-    const { busy } = await this.loadSpaceBusy(
-      parkingLotId,
-      vehicleType,
-      new Date(start),
-      new Date(start + settings.maxReservationHours * HOUR_MS),
-    );
-    const rate = await this.ratesService.findApplicableRate(parkingLotId, vehicleType, new Date(start));
-    const pricePerHour = rate ? Number(rate.pricePerHour) : 0;
-    const discountPercent = this.discountPercentFor(parkingLot);
+    const { last } = bookableRange(nowMs, settings);
+    const { start } = reservationInterval(startDate, startDate, settings);
+    const { end } = reservationInterval(startDate, last, settings);
+    const { busy } = await this.loadSpaceBusy(parkingLotId, vehicleType, new Date(start), new Date(end));
 
-    const days = exitSlots(nowMs, start, settings, busy, this.imminentMsFor(parkingLot)).map(d => ({
-      date: d.date,
-      slots: d.slots.map(sl => ({
-        ...sl,
-        ...quote(nowMs, start, new Date(sl.endTime).getTime(), pricePerHour, discountPercent),
-      })),
+    const days = dailyExitDays(nowMs, startDate, settings, busy, this.imminentMsFor(parkingLot)).map(d => ({
+      ...d,
+      ...quoteDaily(d.days, daily!.pricePerDay, depositAmount!),
     }));
 
     return {
-      startTime: new Date(start).toISOString(),
-      startLocal: `${localDateKey(start, settings.timeZone)} ${localHourLabel(start, settings.timeZone)}`,
-      scheduled: isScheduled(nowMs, start),
-      pricePerHour: rate ? pricePerHour : null,
-      scheduledDiscountPercent: discountPercent,
+      startDate,
+      openTime: settings.openTime?.slice(0, 5),
+      closeTime: settings.closeTime?.slice(0, 5),
+      pricePerDay: daily!.pricePerDay,
+      depositAmount,
       days,
     };
   }
 
   // ============================
-  // CREATE
+  // CREATE (reserva por jornadas + seña)
   // ============================
-  async create(createDto: CreateReservationDto, userId: string): Promise<ReservationResponseDto> {
+
+  /**
+   * Crea la reserva para un vehículo del perfil del cliente y cobra la seña con la billetera.
+   * - El tipo y la patente salen del vehículo registrado: nunca del cliente.
+   * - El espacio se elige dentro de una transacción con bloqueo por estacionamiento y por
+   *   vehículo, así dos solicitudes simultáneas no pueden tomar el mismo lugar.
+   * - Si la billetera no tiene saldo, la reserva queda "pendiente de pago" durante
+   *   DEPOSIT_PAYMENT_MINUTES y el cliente puede reintentar el pago.
+   */
+  async create(createDto: CreateReservationDto, userId: string): Promise<CreateReservationResultDto> {
     const client = await this.clientRepository.findOne({ where: { userId } });
     if (!client) throw new NotFoundException('Perfil de cliente no encontrado');
 
-    const startTime = new Date(createDto.startTime);
-    const endTime = new Date(createDto.endTime);
-    const now = new Date();
-    const nowMs = now.getTime();
-
-    if (Number.isNaN(startTime.getTime()) || Number.isNaN(endTime.getTime()))
-      throw new BadRequestException('Fechas de reserva inválidas');
-    if (startTime < now) throw new BadRequestException('La fecha de inicio no puede ser en el pasado');
-    if (endTime <= startTime) throw new BadRequestException('La fecha de fin debe ser posterior a la fecha de inicio');
+    // Propiedad del vehículo: 404 para no revelar vehículos de otros clientes
+    const vehicle = await this.dataSource.manager.findOne(ClientVehicle, {
+      where: { id: createDto.clientVehicleId, clientProfileId: client.id },
+    });
+    if (!vehicle) throw new NotFoundException('Vehículo no encontrado en tu perfil');
 
     const parkingLot = await this.loadReservableParkingLot(createDto.parkingLotId, true);
-    const settings = this.scheduleSettings(parkingLot);
+    const settings = this.dailySettings(parkingLot);
+    const nowMs = Date.now();
 
-    // Reglas de horario: hora en punto, >= 1 h desde ahora, dentro del horario de atención
-    const entryError = validateEntry(nowMs, startTime.getTime(), settings);
-    if (entryError) throw new BadRequestException(entryError);
-    const exitError = validateExit(startTime.getTime(), endTime.getTime(), settings);
-    if (exitError) throw new BadRequestException(exitError);
-
-    // Espacio asegurado: el primero libre durante TODO el intervalo (no solo "disponible ahora")
-    const { spaces, busy } = await this.loadSpaceBusy(createDto.parkingLotId, createDto.vehicleType, startTime, endTime);
-    if (spaces.length === 0)
-      throw new BadRequestException(`No hay espacios reservables para vehículos tipo ${createDto.vehicleType}`);
-    const free = freeSpaces(busy, startTime.getTime(), endTime.getTime(), nowMs, this.imminentMsFor(parkingLot));
-    if (free.length === 0) throw new ConflictException('No hay espacios disponibles en el horario seleccionado');
-    const selectedSpace = spaces.find(sp => sp.id === free[0].spaceId)!;
-
-    const rate = await this.ratesService.findApplicableRate(parkingLot.id, createDto.vehicleType, startTime);
-    if (!rate) throw new BadRequestException('No hay tarifa configurada para este tipo de vehículo');
-    const price = quote(
-      nowMs,
-      startTime.getTime(),
-      endTime.getTime(),
-      Number(rate.pricePerHour),
-      this.discountPercentFor(parkingLot),
-    );
-
-    const expiresAt = new Date();
-    expiresAt.setMinutes(expiresAt.getMinutes() + (parkingLot.settings.reservationHoldMinutes || 120));
-    // nunca expira después de la hora de ingreso
-    if (expiresAt > startTime) expiresAt.setTime(startTime.getTime());
-    const blockSpaceAt = new Date(startTime);
-    blockSpaceAt.setHours(blockSpaceAt.getHours() - (parkingLot.settings.blockSpaceHoursBefore || 2));
-
-    const reservation = new Reservation();
-    reservation.clientId = client.id;
-    reservation.spaceId = selectedSpace.id;
-    reservation.vehicleType = createDto.vehicleType;
-    reservation.vehiclePlate = createDto.vehiclePlate;
-    reservation.startTime = startTime;
-    reservation.endTime = endTime;
-    reservation.status = ReservationStatus.PENDING_CONFIRMATION;
-    reservation.totalAmount = price.totalAmount;
-    reservation.baseAmount = price.baseAmount;
-    reservation.discountPercent = price.discountPercent;
-    reservation.isScheduled = price.scheduled;
-    reservation.appliedRateId = rate.id;
-    reservation.expiresAt = expiresAt;
-    reservation.blockSpaceAt = blockSpaceAt;
-    reservation.createdAt = new Date();
-
-    await this.reservationRepository.save(reservation);
-
-    if (blockSpaceAt <= now && selectedSpace.status === SpaceStatus.AVAILABLE) {
-      selectedSpace.status = SpaceStatus.RESERVED;
-      selectedSpace.isReserved = true;
-      selectedSpace.reservedUntil = startTime;
-      await this.spaceRepository.save(selectedSpace);
-      this.websocketGateway.emitSpaceUpdate(parkingLot.id, selectedSpace.id, SpaceStatus.RESERVED);
-      this.websocketGateway.emitParkingAvailability(parkingLot.id);
+    const rangeError = validateDailyRange(nowMs, createDto.startDate, createDto.endDate, settings);
+    if (rangeError) throw new BadRequestException(rangeError);
+    if (createDto.arrivalHour) {
+      const e = validateApproxHour('arrival', createDto.startDate, createDto.arrivalHour, settings);
+      if (e) throw new BadRequestException(e);
+    }
+    if (createDto.departureHour) {
+      const e = validateApproxHour('departure', createDto.endDate, createDto.departureHour, settings);
+      if (e) throw new BadRequestException(e);
+    }
+    if (createDto.arrivalHour && createDto.departureHour && createDto.startDate === createDto.endDate) {
+      const a = approxInstant(createDto.startDate, createDto.arrivalHour, settings)!;
+      const d = approxInstant(createDto.endDate, createDto.departureHour, settings)!;
+      if (d <= a) throw new BadRequestException('El horario aproximado de salida debe ser posterior al de llegada');
     }
 
-    const savedReservation = await this.reservationRepository.findOne({
-      where: { id: reservation.id },
-      relations: ['client', 'space', 'space.parkingLot'],
-    });
+    const { daily, depositAmount, unavailableReason } = await this.pricingFor(parkingLot, vehicle.vehicleType);
+    if (unavailableReason) throw new BadRequestException(unavailableReason);
 
-    // La reserva ya está guardada: un fallo del mail al dueño no debe devolver error al cliente
-    try {
-      await this.notificationsService.sendNewReservationNotification(parkingLot.owner.user.email, {
-        reservationId: savedReservation!.id,
-        spaceNumber: selectedSpace.spaceNumber,
+    const { start, end, days } = reservationInterval(createDto.startDate, createDto.endDate, settings);
+    const price = quoteDaily(days, daily!.pricePerDay, depositAmount!);
+    const startTime = new Date(start);
+    const endTime = new Date(end);
+
+    const reservationId = await this.dataSource.transaction(async manager => {
+      // Orden fijo de bloqueos: vehículo y luego estacionamiento
+      await manager.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`reservation-vehicle:${normalizePlate(vehicle.plate)}`]);
+      await manager.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`reservation-lot:${parkingLot.id}`]);
+
+      // Un mismo vehículo no puede tener dos reservas superpuestas (en ningún estacionamiento)
+      const overlap: { id: string }[] = await manager.query(
+        `SELECT r.id FROM reservations r
+          WHERE r.status = ANY($1::reservations_status_enum[])
+            AND r.start_time < $2 AND r.end_time > $3
+            AND (r.client_vehicle_id = $4 OR ${sqlNormalizedPlate('r.vehicle_plate')} = $5)
+          LIMIT 1`,
+        [ReservationsService.HOLDING_STATUSES, endTime, startTime, vehicle.id, normalizePlate(vehicle.plate)],
+      );
+      if (overlap.length) {
+        throw new ConflictException({
+          code: VEHICLE_RESERVATION_OVERLAP,
+          message: 'Este vehículo ya tiene una reserva para esas fechas',
+        });
+      }
+
+      const { spaces, busy } = await this.loadSpaceBusy(parkingLot.id, vehicle.vehicleType, startTime, endTime, manager);
+      if (spaces.length === 0)
+        throw new BadRequestException('No hay espacios reservables para este tipo de vehículo');
+      const free = freeSpaces(busy, start, end, nowMs, this.imminentMsFor(parkingLot));
+      if (free.length === 0) throw new ConflictException('No hay espacios disponibles para las fechas seleccionadas');
+
+      const expiresAt = new Date(nowMs + DEPOSIT_PAYMENT_MINUTES * 60_000);
+      if (expiresAt > startTime) expiresAt.setTime(start);
+      const blockSpaceAt = new Date(start - (parkingLot.settings.blockSpaceHoursBefore ?? 2) * HOUR_MS);
+
+      const reservation = manager.create(Reservation, {
+        clientId: client.id,
+        spaceId: free[0].spaceId,
+        clientVehicleId: vehicle.id,
+        vehicleType: vehicle.vehicleType,
+        vehiclePlate: vehicle.plate,
         startTime,
         endTime,
-        vehiclePlate: createDto.vehiclePlate,
+        status: ReservationStatus.PENDING_PAYMENT,
+        billingMode: DAILY_BILLING,
+        days: price.days,
+        dailyRate: price.dailyRate,
+        depositAmount: price.depositAmount,
+        totalAmount: price.totalAmount,
+        baseAmount: price.totalAmount,
+        isScheduled: false,
+        appliedRateId: daily!.rate.id,
+        arrivalHour: createDto.arrivalHour ?? null,
+        departureHour: createDto.departureHour ?? null,
+        expiresAt,
+        blockSpaceAt,
+        noShow: false,
       });
-    } catch (error) {
-      console.error(`[CREATE] No se pudo enviar el mail de nueva reserva ${savedReservation!.id}:`, error);
-    }
-    this.websocketGateway.emitNewReservation(parkingLot.id, {
-      id: savedReservation!.id,
-      spaceNumber: selectedSpace.spaceNumber,
-      startTime: savedReservation!.startTime,
-      endTime: savedReservation!.endTime,
-      vehiclePlate: savedReservation!.vehiclePlate,
-      clientName: client.name,
+      const saved = await manager.save(reservation);
+      return saved.id;
     });
 
-    return this.mapToResponseDto(savedReservation!);
+    const deposit = await this.chargeDeposit(reservationId, userId);
+    return { reservation: await this.findOneForRequester(reservationId, userId, UserRole.CLIENT), deposit };
+  }
+
+  /**
+   * POST /reservations/:id/deposit — reintenta el pago de la seña con la billetera
+   * (reservas que quedaron "pendientes de pago" por falta de saldo).
+   */
+  async payDeposit(reservationId: string, userId: string): Promise<CreateReservationResultDto> {
+    const reservation = await this.reservationRepository.findOne({ where: { id: reservationId }, relations: ['client'] });
+    if (!reservation || reservation.client?.userId !== userId) throw new NotFoundException(`Reserva con ID ${reservationId} no encontrada`);
+    if (reservation.billingMode !== DAILY_BILLING || reservation.status !== ReservationStatus.PENDING_PAYMENT)
+      throw new ConflictException({ code: PaymentErrorCode.NOT_PAYABLE, message: 'La reserva no tiene una seña pendiente de pago' });
+    const deposit = await this.chargeDeposit(reservationId, userId);
+    if (deposit.status !== 'paid') {
+      throw new UnprocessableEntityException({
+        code: deposit.code ?? PaymentErrorCode.NOT_PAYABLE,
+        message: deposit.message,
+        balanceCents: deposit.balanceCents,
+        amountCents: deposit.amountCents,
+      });
+    }
+    return { reservation: await this.findOneForRequester(reservationId, userId, UserRole.CLIENT), deposit };
+  }
+
+  /** Cobra la seña con la billetera. No lanza por saldo insuficiente: lo informa */
+  private async chargeDeposit(reservationId: string, userId: string): Promise<CreateReservationResultDto['deposit']> {
+    try {
+      const { payment, walletBalanceCents } = await this.paymentsService.payWithWallet(
+        userId,
+        ObligationType.RESERVATION,
+        reservationId,
+        `deposit:${reservationId}`,
+      );
+      await this.notifyNewRequest(reservationId);
+      return {
+        status: 'paid',
+        amountCents: payment.amountCents,
+        balanceCents: walletBalanceCents,
+        message: 'Seña abonada con tu billetera. La reserva espera la confirmación del estacionamiento.',
+      };
+    } catch (err: any) {
+      const body = typeof err?.getResponse === 'function' ? err.getResponse() : null;
+      const code = body?.code as string | undefined;
+      if (code === PaymentErrorCode.INSUFFICIENT_FUNDS) {
+        return {
+          status: 'pending',
+          code,
+          amountCents: body.amountCents,
+          balanceCents: body.balanceCents,
+          message: `Saldo insuficiente en la billetera. Cargá saldo y pagá la seña antes de ${DEPOSIT_PAYMENT_MINUTES} minutos para mantener la reserva.`,
+        };
+      }
+      this.logger.warn(`No se pudo cobrar la seña de ${reservationId}: ${err?.message ?? err}`);
+      return {
+        status: 'failed',
+        code: code ?? 'DEPOSIT_FAILED',
+        message: body?.message ?? 'No se pudo cobrar la seña. La reserva no quedó confirmada.',
+      };
+    }
+  }
+
+  /** Mail y evento en tiempo real al dueño: recién cuando la seña está paga */
+  private async notifyNewRequest(reservationId: string): Promise<void> {
+    const r = await this.reservationRepository.findOne({
+      where: { id: reservationId },
+      relations: ['client', 'space', 'space.parkingLot', 'space.parkingLot.owner', 'space.parkingLot.owner.user'],
+    });
+    if (!r) return;
+    try {
+      const email = r.space?.parkingLot?.owner?.user?.email;
+      if (email) {
+        await this.notificationsService.sendNewReservationNotification(email, {
+          reservationId: r.id,
+          spaceNumber: r.space.spaceNumber,
+          startTime: r.startTime,
+          endTime: r.endTime,
+          vehiclePlate: r.vehiclePlate,
+        });
+      }
+    } catch (error) {
+      this.logger.error(`No se pudo enviar el mail de nueva reserva ${r.id}: ${error}`);
+    }
+    this.websocketGateway.emitNewReservation(r.space.parkingLotId, {
+      id: r.id,
+      spaceNumber: r.space.spaceNumber,
+      startTime: r.startTime,
+      endTime: r.endTime,
+      vehiclePlate: r.vehiclePlate,
+      clientName: r.client?.name,
+    });
   }
 
   // ============================
@@ -512,7 +625,10 @@ export class ReservationsService {
         throw new BadRequestException('No se puede cancelar una reserva ya completada');
       if ([ReservationStatus.CANCELLED_BY_CLIENT, ReservationStatus.CANCELLED_BY_PARKING].includes(reservation.status))
         throw new BadRequestException('La reserva ya fue cancelada');
+      if (reservation.status === ReservationStatus.EXPIRED)
+        throw new BadRequestException('La reserva ya venció');
 
+      // La seña no se devuelve cuando cancela el cliente (regla vigente de cancelaciones)
       reservation.status = ReservationStatus.CANCELLED_BY_CLIENT;
       reservation.cancelledAt = new Date();
       reservation.cancellationReason = 'Cancelado por el cliente';
@@ -568,11 +684,18 @@ export class ReservationsService {
         throw new ForbiddenException('No tienes permiso para cancelar reservas');
       if (reservation.status === ReservationStatus.COMPLETED)
         throw new BadRequestException('No se puede cancelar una reserva ya completada');
+      if (!ReservationsService.HOLDING_STATUSES.includes(reservation.status))
+        throw new BadRequestException(`La reserva no se puede cancelar (estado actual: ${reservation.status})`);
 
       reservation.status = ReservationStatus.CANCELLED_BY_PARKING;
       reservation.cancelledAt = new Date();
       reservation.cancellationReason = reason || 'Cancelado por el estacionamiento';
       await queryRunner.manager.save(reservation);
+
+      // Rechazo del estacionamiento: la seña vuelve a la billetera del cliente (una sola vez)
+      if (reservation.billingMode === DAILY_BILLING) {
+        await this.paymentsService.refundReservationDeposit(queryRunner.manager, reservation.id, 'reservation_cancelled_by_parking');
+      }
 
       const space = reservation.space;
       if (space && space.status === SpaceStatus.RESERVED) {
@@ -620,19 +743,19 @@ export class ReservationsService {
     }
     const reservations = await this.reservationRepository.find({
       where,
-      relations: ['client', 'space', 'space.parkingLot'],
+      relations: ['client', 'space', 'space.parkingLot', 'clientVehicle'],
       order: { createdAt: 'DESC' },
     });
-    return reservations.map(r => this.mapToResponseDto(r));
+    return this.toDtos(reservations);
   }
 
   async findOne(id: string): Promise<ReservationResponseDto> {
     const reservation = await this.reservationRepository.findOne({
       where: { id },
-      relations: ['client', 'space', 'space.parkingLot', 'appliedRate'],
+      relations: ['client', 'space', 'space.parkingLot', 'appliedRate', 'clientVehicle'],
     });
     if (!reservation) throw new NotFoundException(`Reserva con ID ${id} no encontrada`);
-    return this.mapToResponseDto(reservation);
+    return (await this.toDtos([reservation]))[0];
   }
 
   /**
@@ -643,7 +766,7 @@ export class ReservationsService {
   async findOneForRequester(id: string, userId: string, userRole: UserRole): Promise<ReservationResponseDto> {
     const reservation = await this.reservationRepository.findOne({
       where: { id },
-      relations: ['client', 'space', 'space.parkingLot', 'space.parkingLot.owner', 'appliedRate'],
+      relations: ['client', 'space', 'space.parkingLot', 'space.parkingLot.owner', 'appliedRate', 'clientVehicle'],
     });
     if (!reservation) throw new NotFoundException(`Reserva con ID ${id} no encontrada`);
     const allowed =
@@ -651,7 +774,7 @@ export class ReservationsService {
       (userRole === UserRole.CLIENT && reservation.client?.userId === userId) ||
       (userRole === UserRole.PARKING_OWNER && reservation.space?.parkingLot?.owner?.userId === userId);
     if (!allowed) throw new NotFoundException(`Reserva con ID ${id} no encontrada`);
-    return this.mapToResponseDto(reservation);
+    return (await this.toDtos([reservation]))[0];
   }
 
   async findMyReservations(userId: string): Promise<ReservationResponseDto[]> {
@@ -659,10 +782,10 @@ export class ReservationsService {
     if (!client) throw new NotFoundException('Perfil de cliente no encontrado');
     const reservations = await this.reservationRepository.find({
       where: { clientId: client.id },
-      relations: ['client', 'space', 'space.parkingLot'],
+      relations: ['client', 'space', 'space.parkingLot', 'clientVehicle'],
       order: { createdAt: 'DESC' },
     });
-    return reservations.map(r => this.mapToResponseDto(r));
+    return this.toDtos(reservations);
   }
 
   async findByParkingLot(parkingLotId: string, userId: string, userRole: UserRole): Promise<ReservationResponseDto[]> {
@@ -670,10 +793,10 @@ export class ReservationsService {
       throw new ForbiddenException('No tienes permiso para ver estas reservas');
     const reservations = await this.reservationRepository.find({
       where: { space: { parkingLotId } },
-      relations: ['client', 'space', 'space.parkingLot','client.user'],
+      relations: ['client', 'space', 'space.parkingLot', 'client.user', 'clientVehicle'],
       order: { startTime: 'ASC' },
     });
-    return reservations.map(r => this.mapToResponseDto(r));
+    return this.toDtos(reservations);
   }
 
   async update(id: string, updateDto: UpdateReservationDto, userId: string, userRole: UserRole): Promise<ReservationResponseDto> {
@@ -749,19 +872,49 @@ export class ReservationsService {
   // ============================
   @Cron(CronExpression.EVERY_5_MINUTES)
   async expirePendingReservations() {
+    const now = new Date();
     const expired = await this.reservationRepository.find({
-      where: { status: ReservationStatus.PENDING_CONFIRMATION, expiresAt: LessThan(new Date()) },
-      relations: ['client', 'client.user', 'space'],
+      where: {
+        status: In([ReservationStatus.PENDING_CONFIRMATION, ReservationStatus.PENDING_PAYMENT]),
+        expiresAt: LessThan(now),
+      },
+      select: ['id'],
     });
-    for (const r of expired) {
-      r.status = ReservationStatus.EXPIRED;
-      await this.reservationRepository.save(r);
-      if (r.client?.user?.email) {
-        await this.notificationsService.sendReservationExpiredNotification(
-          r.client.user.email,
-          { reservationId: r.id, spaceNumber: r.space?.spaceNumber || 'N/A' },
-        );
+    for (const { id } of expired) {
+      try {
+        await this.expirePending(id);
+      } catch (error) {
+        this.logger.error(`[CRON] No se pudo vencer la reserva pendiente ${id}: ${error}`);
       }
+    }
+  }
+
+  /**
+   * Vence una reserva pendiente. Si el estacionamiento no respondió a tiempo y la
+   * seña estaba paga, se devuelve a la billetera (una sola vez), igual que un rechazo.
+   */
+  async expirePending(id: string): Promise<void> {
+    let notify: { email?: string; spaceNumber?: string } | null = null;
+    await this.dataSource.transaction(async manager => {
+      const r = await manager.findOne(Reservation, { where: { id }, lock: { mode: 'pessimistic_write' } });
+      if (!r || !r.expiresAt || r.expiresAt >= new Date()) return;
+      if (r.status !== ReservationStatus.PENDING_CONFIRMATION && r.status !== ReservationStatus.PENDING_PAYMENT) return;
+      const wasAwaitingOwner = r.status === ReservationStatus.PENDING_CONFIRMATION;
+      r.status = ReservationStatus.EXPIRED;
+      await manager.save(r);
+      if (wasAwaitingOwner && r.billingMode === DAILY_BILLING) {
+        await this.paymentsService.refundReservationDeposit(manager, r.id, 'reservation_expired_unanswered');
+      }
+      if (wasAwaitingOwner) {
+        const full = await manager.findOne(Reservation, { where: { id }, relations: ['client', 'client.user', 'space'] });
+        notify = { email: full?.client?.user?.email, spaceNumber: full?.space?.spaceNumber };
+      }
+    });
+    const n = notify as { email?: string; spaceNumber?: string } | null;
+    if (n?.email) {
+      await this.notificationsService
+        .sendReservationExpiredNotification(n.email, { reservationId: id, spaceNumber: n.spaceNumber || 'N/A' })
+        .catch(e => this.logger.error(`[CRON] Mail de vencimiento ${id}: ${e}`));
     }
   }
 
@@ -838,33 +991,68 @@ export class ReservationsService {
     }
   }
 
+  /**
+   * Reservas confirmadas sin ingreso:
+   * - Por horas (históricas): vencen 10 minutos después del inicio.
+   * - Por jornadas: vencen al cierre de la última jornada reservada. Se adeuda el
+   *   total de todos los días menos la seña (obligación RES_BALANCE en "Pendientes").
+   * Al vencer se libera el espacio si estaba bloqueado. Nunca se registra un ingreso.
+   */
   @Cron(CronExpression.EVERY_5_MINUTES)
   async expireConfirmedReservations() {
     const now = new Date();
     const gracePeriod = 10 * 60 * 1000; // 10 minutos
-    const expired = await this.reservationRepository.find({
+    const legacy = await this.reservationRepository.find({
       where: {
         status: ReservationStatus.CONFIRMED,
+        billingMode: IsNull(),
         startTime: LessThan(new Date(now.getTime() - gracePeriod)),
       },
-      relations: ['space'],
+      select: ['id'],
     });
-    for (const r of expired) {
+    const daily = await this.reservationRepository.find({
+      where: { status: ReservationStatus.CONFIRMED, billingMode: DAILY_BILLING, endTime: LessThan(now) },
+      select: ['id'],
+    });
+    for (const { id } of [...legacy, ...daily]) {
+      try {
+        await this.expireConfirmed(id);
+      } catch (error) {
+        this.logger.error(`[CRON] No se pudo vencer la reserva confirmada ${id}: ${error}`);
+      }
+    }
+  }
+
+  async expireConfirmed(id: string): Promise<void> {
+    let done: Reservation | null = null;
+    await this.dataSource.transaction(async manager => {
+      const locked = await manager.findOne(Reservation, { where: { id }, lock: { mode: 'pessimistic_write' } });
+      if (!locked || locked.status !== ReservationStatus.CONFIRMED) return;
+      const r = (await manager.findOne(Reservation, { where: { id }, relations: ['space', 'client', 'client.user'] }))!;
+      const isDaily = r.billingMode === DAILY_BILLING;
+      const due = isDaily ? new Date(r.endTime) : new Date(new Date(r.startTime).getTime() + 10 * 60 * 1000);
+      if (due >= new Date()) return;
       r.status = ReservationStatus.EXPIRED;
-      await this.reservationRepository.save(r);
+      if (isDaily) r.noShow = true;
+      await manager.save(r);
       if (r.space && r.space.status === SpaceStatus.RESERVED) {
         r.space.status = SpaceStatus.AVAILABLE;
         r.space.isReserved = false;
         r.space.reservedUntil = null;
-        await this.spaceRepository.save(r.space);
-        this.websocketGateway.emitSpaceUpdate(r.space.parkingLotId, r.space.id, SpaceStatus.AVAILABLE);
+        await manager.save(r.space);
       }
-      if (r.client?.user?.email) {
-        await this.notificationsService.sendReservationConfirmedExpiredNotification(
-          r.client.user.email,
-          { reservationId: r.id, spaceNumber: r.space?.spaceNumber || 'N/A' },
-        );
-      }
+      done = r;
+    });
+    const r = done as Reservation | null;
+    if (!r) return;
+    if (r.space) this.websocketGateway.emitSpaceUpdate(r.space.parkingLotId, r.space.id, r.space.status);
+    if (r.client?.user?.email) {
+      await this.notificationsService
+        .sendReservationConfirmedExpiredNotification(r.client.user.email, {
+          reservationId: r.id,
+          spaceNumber: r.space?.spaceNumber || 'N/A',
+        })
+        .catch(e => this.logger.error(`[CRON] Mail de vencimiento ${r.id}: ${e}`));
     }
   }
 
@@ -890,7 +1078,8 @@ export class ReservationsService {
     const conflicting = await manager.find(Reservation, {
       where: {
         spaceId: In(spaceIds),
-        status: In([ReservationStatus.PENDING_CONFIRMATION, ReservationStatus.CONFIRMED]),
+        status: In(ReservationsService.HOLDING_STATUSES),
+        id: Not(reservation.id),
         startTime: LessThan(reservation.endTime),
         endTime: MoreThan(reservation.startTime),
       },
@@ -925,14 +1114,39 @@ export class ReservationsService {
     }
   }
 
+  /** Mapea reservas junto con el estado de su seña (una sola consulta a payments) */
+  private async toDtos(reservations: Reservation[]): Promise<ReservationResponseDto[]> {
+    const dailyIds = reservations.filter(r => r.billingMode === DAILY_BILLING).map(r => r.id);
+    const deposits = await this.paymentsService.depositSummaries(dailyIds);
+    const balances = new Set<string>();
+    const noShowIds = reservations.filter(r => r.noShow).map(r => r.id);
+    if (noShowIds.length) {
+      const rows: { reservation_id: string }[] = await this.dataSource.query(
+        `SELECT reservation_id FROM payments WHERE obligation_type = $1 AND status = $2 AND reservation_id = ANY($3::uuid[])`,
+        [ObligationType.RES_BALANCE, PaymentStatus.APPROVED, noShowIds],
+      );
+      rows.forEach(row => balances.add(row.reservation_id));
+    }
+    return reservations.map(r => {
+      const dto = this.mapToResponseDto(r);
+      if (r.billingMode !== DAILY_BILLING) return dto;
+      const dep = deposits.get(r.id);
+      dto.depositStatus = dep ? (dep.status === PaymentStatus.REFUNDED ? 'refunded' : 'paid') : 'unpaid';
+      dto.depositPaidAmount = dep ? centsToDecimal(dep.amountCents) : 0;
+      if (r.noShow) {
+        const total = Number(r.totalAmount ?? 0);
+        const paid = dep && dep.status === PaymentStatus.APPROVED ? centsToDecimal(dep.amountCents) : 0;
+        dto.balanceDue = balances.has(r.id) ? 0 : Math.max(0, Math.round((total - paid) * 100) / 100);
+      }
+      return dto;
+    });
+  }
+
   private mapToResponseDto(reservation: Reservation): ReservationResponseDto {
-    // Función para formatear fecha a string ISO con offset -03:00 (Argentina)
-    const formatDate = (date: Date | undefined): string | undefined => {
-      if (!date) return undefined;
-      // Ajustar a zona horaria Argentina
-      const argentinaDate = new Date(date.toLocaleString('en-US', { timeZone: 'America/Argentina/Buenos_Aires' }));
-      return argentinaDate.toISOString();
-    };
+    const iso = (date: Date | undefined | null): string | undefined => (date ? new Date(date).toISOString() : undefined);
+    const isDaily = reservation.billingMode === DAILY_BILLING;
+    const startMs = new Date(reservation.startTime).getTime();
+    const endMs = new Date(reservation.endTime).getTime();
     return {
       id: reservation.id,
       spaceId: reservation.spaceId,
@@ -941,21 +1155,35 @@ export class ReservationsService {
       parkingLotName: reservation.space?.parkingLot?.name || '',
       vehicleType: reservation.vehicleType,
       vehiclePlate: reservation.vehiclePlate,
-      startTime: formatDate(reservation.startTime) || reservation.startTime.toISOString(),
-      endTime: formatDate(reservation.endTime) || reservation.endTime.toISOString(),
+      startTime: iso(reservation.startTime)!,
+      endTime: iso(reservation.endTime)!,
       status: reservation.status,
-      totalAmount: reservation.totalAmount,
-      createdAt: formatDate(reservation.createdAt) || reservation.createdAt.toISOString(),
-      expiresAt: formatDate(reservation.expiresAt) || reservation.expiresAt?.toISOString(),
+      totalAmount: reservation.totalAmount != null ? Number(reservation.totalAmount) : undefined,
+      createdAt: iso(reservation.createdAt)!,
+      expiresAt: iso(reservation.expiresAt),
       clientName: reservation.client?.name,
-      avatarUrl:reservation.client?.user?.avatarUrl || '',
-      isScheduled: reservation.isScheduled ?? false,
-      baseAmount: reservation.baseAmount != null ? Number(reservation.baseAmount) : undefined,
-      discountPercent: reservation.discountPercent != null ? Number(reservation.discountPercent) : undefined,
+      avatarUrl: reservation.client?.user?.avatarUrl || '',
       parkingLotAddress: reservation.space?.parkingLot?.address,
-      startLocal: reservation.startTime ? toLocalLabel(new Date(reservation.startTime).getTime()) : undefined,
-      endLocal: reservation.endTime ? toLocalLabel(new Date(reservation.endTime).getTime()) : undefined,
+      startLocal: reservation.startTime ? toLocalLabel(startMs) : undefined,
+      endLocal: reservation.endTime ? toLocalLabel(endMs) : undefined,
+      billingMode: isDaily ? 'daily' : 'hourly',
+      clientVehicleId: reservation.clientVehicleId ?? null,
+      vehicleName: reservation.clientVehicle?.name ?? null,
+      ...(isDaily
+        ? {
+            startDate: localDay(startMs),
+            // el cierre puede caer al día siguiente (jornada nocturna): la fecha de egreso es la de la última jornada
+            endDate: localDay(startMs + ((reservation.days ?? 1) - 1) * 24 * HOUR_MS),
+            days: reservation.days ?? 1,
+            dailyRate: reservation.dailyRate != null ? Number(reservation.dailyRate) : undefined,
+            depositAmount: reservation.depositAmount != null ? Number(reservation.depositAmount) : undefined,
+            arrivalHour: reservation.arrivalHour ?? null,
+            departureHour: reservation.departureHour ?? null,
+            noShow: reservation.noShow,
+            openTime: reservation.space?.parkingLot?.openTime?.slice(0, 5),
+            closeTime: reservation.space?.parkingLot?.closeTime?.slice(0, 5),
+          }
+        : {}),
     };
-
   }
 }

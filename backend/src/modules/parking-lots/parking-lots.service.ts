@@ -340,7 +340,7 @@ export class ParkingLotsService {
     // 5. Obtener tarifas (opcional)
     const rates = await this.rateRepository.find({
       where: { parkingLotId: parkingLot.id, isActive: true },
-      select: ['vehicleType', 'pricePerHour'],
+      select: ['vehicleType', 'pricePerHour', 'pricePerDay'],
     });
 
     return {
@@ -410,7 +410,7 @@ export class ParkingLotsService {
     // 5. Obtener tarifas (opcional)
     const rates = await this.rateRepository.find({
       where: { parkingLotId: parkingLot.id, isActive: true },
-      select: ['vehicleType', 'pricePerHour'],
+      select: ['vehicleType', 'pricePerHour', 'pricePerDay'],
     });
 
     return {
